@@ -1,12 +1,14 @@
 {
   "formatVersion": 2,
   "release": "DevSpacePortable-Windows-x64-1.1.70",
-  "builtAt": "2026-11-25T18:24:58+08:00",
+  "builtAt": "2026-11-30T17:15:25+08:00",
   "platform": "win32-x64",
   "releaseMetadata": {
-    "requiresToolSchemaRefresh": true
+    "requiresToolSchemaRefresh": true,
+    "statusGuidanceCompact": true,
+    "sameTurnToolResultsDoNotRequireStatus": true
   },
-  "displayVersion": "1.1.70 dev3",
+  "displayVersion": "1.1.70 dev4",
   "runtime": {
     "node": "24.18.1",
     "gitForWindows": "2.51.2.windows.1",

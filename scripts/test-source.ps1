@@ -166,6 +166,7 @@ $Tests = @(
     "setup/test-remote-workspace-backend.mjs",
     "setup/test-linux-agent-contract.mjs",
     "setup/test-continuation-guard.mjs",
+    "setup/test-continuation-guidance-dev4.mjs",
     "setup/test-continuation-architecture.mjs",
     "setup/test-auto-continuation-toggle.mjs",
     "setup/test-legacy-next-bootstrap.mjs",

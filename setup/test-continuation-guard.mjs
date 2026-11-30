@@ -199,8 +199,8 @@ for (const pattern of [
   /requiredMilestones/,
   /completion.*evidence|provide concrete evidence/is,
 ]) assert.match(server, pattern);
-assert.match(server, /resident[^\n]{0,500}(?:persistent process monitoring|process monitoring)[\s\S]{0,700}(?:running process never blocks recovery|completed process never ends a live model turn)/,
-  "server guidance must define resident as persistent process monitoring plus ordinary assistant-turn recovery");
+assert.match(server, /continuationMode:\s*z\.enum\(\["completion-driven", "timeout-recovery", "resident"\]\)/,
+  "resident must remain an available task continuation mode even when verbose model-facing guidance is removed");
 assert.doesNotMatch(server, /snapshot\.running && effectivePersistent && config\.features\?\.continuationGuard && runtimeState/,
   "exec_command must not auto-register every still-running persistent process as a continuation wake");
 assert.doesNotMatch(server, /action: "watch-process",[\s\S]{0,220}processHandle: snapshot\.processHandle/,
@@ -270,8 +270,10 @@ assert.match(server, /completion-driven[\s\S]{0,900}timeout-recovery[\s\S]{0,900
   "tool contract must expose completion-driven, strict timeout-recovery, and explicit resident modes");
 assert.match(server, /maxContinuations[\s\S]{0,260}0 or omitted means unlimited[\s\S]{0,900}wallClockMinutes[\s\S]{0,260}0 or omitted means unlimited/,
   "completion-driven Task Contracts must expose unlimited continuation/wall-clock defaults");
-assert.match(server, /completion-driven means required milestones and evidence, not elapsed time, own completion/,
-  "completion-driven Task Contracts must remain milestone/evidence-owned instead of becoming timer-owned");
+assert.match(runtimeStateSource, /remainingMilestones|nextRequiredMilestones/,
+  "completion-driven Task Contracts must retain milestone-based completion state");
+assert.match(server, /continue executable work until verified complete/,
+  "compact task guidance must not replace milestone completion with a timer");
 assert.match(server, /"confirm-turn-limit"/,
   "continuation_task must retain the explicit confirm-turn-limit control action");
 assert.match(coordinator, /SUSPECTED_STALL/,
@@ -305,8 +307,10 @@ assert.match(runtimeStateSource, /assistant_turn_state[\s\S]{0,2200}COMPLETION_R
   "runtime must persist the Assistant Turn Completion Contract rather than infer completion from request silence");
 assert.match(runtimeStateSource, /preFinalControlRequired[\s\S]{0,1800}turn-complete[\s\S]{0,700}waitingExternal=true/,
   "task directives must fail closed when an incomplete RUNNING turn has not recorded a legal pre-final control action");
-assert.match(server, /Before ANY user-visible final response[\s\S]{0,1800}preFinalControlRequired=true[\s\S]{0,2200}waitingExternal=true[\s\S]{0,1600}RUNNING\/GENERATING/,
-  "server instructions must forbid a bare final from leaving an incomplete DevSpace turn in RUNNING/GENERATING");
+assert.match(server, /function preFinalBarrier\(outcome\)[\s\S]{0,1600}preFinalControlRequired[\s\S]{0,700}mustContinueSameTurn/,
+  "pre-final barrier must still enforce incomplete-turn completion conditions");
+assert.match(server, /Respect finalResponseAllowed\/preFinalControlRequired/,
+  "compact model-facing guidance must honor the same server-owned pre-final gate");
 assert.doesNotMatch(server, /function taskContractText/,
   "ordinary data-plane tools must not rebuild and replay the full Task Contract prose after every operation");
 assert.match(server, /function continuationTransportOutputFields\(\)[\s\S]{0,2200}preFinalControlRequired: z\.boolean\(\)\.optional\(\)[\s\S]{0,500}requiredBeforeFinal: z\.string\(\)\.optional\(\)/,
@@ -723,9 +727,9 @@ assert.match(coordinator, /TRANSIENT_RETRY_DELAYS_MS = \[0, 500, 1_500, 3_000, 5
   "post-sendMessage MCP readiness must stay inside a ten-second bounded retry window");
 assert.match(server, /call continuation_anchor exactly once before substantive DevSpace work/,
   "each manual round must issue its milestone card exactly once before substantive DevSpace work");
-assert.match(server, /Repeated checkpoints with the same required milestone set[\s\S]{0,260}reuse the current generation and must not render duplicates/,
+assert.match(server, /reuse the same taskId\/card for unchanged milestones/,
   "same-milestone synthetic work must reuse the current visible-card generation without duplicate rendering");
-assert.match(server, /anchorMountVerificationPending is true, keep using the requested generation while verification arrives/,
+assert.match(server, /anchorMountVerificationPending/,
   "pending iframe verification must keep using the requested generation instead of minting a duplicate card");
 assert.match(server, /const finalResponseAllowed = outcome\.finalResponseAllowed !== false/,
   "Task Contract rendering must preserve the structured finalResponseAllowed gate");
@@ -773,8 +777,8 @@ assert.match(server, /DO NOT produce a final response now[\s\S]{0,420}same assis
   "the compact ordinary-tool barrier must forbid a bare final and expose only the legal same-turn/stage-boundary/external-wait exits");
 assert.match(server, /status\/progress\/checkpoint summary[\s\S]{0,420}not a legal final boundary/,
   "the compact data-plane barrier must forbid using a checkpoint/progress summary as a yield boundary");
-assert.match(server, /Manual and synthetic turns otherwise use the same full Host reasoning budget[\s\S]{0,700}resumed turn is not one-milestone-per-turn/,
-  "the control-plane contract must preserve manual-equivalent sustained-work semantics without replaying them on every data-plane result");
+assert.match(server, /continueInSameTurn:\s*outcome\.continueInSameTurn/,
+  "the control-plane contract must preserve same-turn execution as structured state without replaying prose on every tool");
 assert.match(server, /nextRequiredMilestones/,
   "Task Contract results must expose remaining milestones as structured state instead of relying on a prose ACK convention");
 assert.match(server, /taskIncomplete:\s*Boolean\(outcome\.taskIncomplete\)[\s\S]{0,520}finalResponseAllowed/,
@@ -789,16 +793,20 @@ assert.match(server, /continueInSameTurn:\s*z\.boolean\(\)\.optional\(\)/,
   "continuation_task structured output must expose continueInSameTurn");
 assert.match(server, /syntheticWorkMustContinue:\s*z\.boolean\(\)\.optional\(\)/,
   "continuation_task structured output must expose syntheticWorkMustContinue");
-assert.match(server, /Retry transient transport failures over bounded readiness backoff before declaring failure/,
-  "server guidance must retain bounded transport-readiness retries");
-assert.match(server, /Before replaying uncertain side effects, inspect durable state/,
-  "transport recovery must remain side-effect aware before replaying uncertain mutations");
-assert.match(server, /CONVERSATION_CARD_PRECONDITION[\s\S]{0,1800}Automatic continuation is opt-in[\s\S]{0,500}while it is disabled, status is a read-only probe and ordinary DevSpace calls do not create continuation records[\s\S]{0,700}When automatic continuation is enabled[\s\S]{0,500}continuation_anchor exactly once before substantive DevSpace work/,
-  "tool descriptions must explain disabled status and record behavior and require one anchor only when enabled");
-assert.match(server, /manualTakeover=true exactly once[\s\S]{0,1200}When automatic continuation is enabled[\s\S]{0,700}continuation_anchor exactly once before substantive DevSpace work/,
-  "manual turn ownership must remain exactly once while card issuance is conditional on the enabled policy");
-assert.match(server, /Synthetic\/App continuation turns omit manualTakeover and reuse the current card while requiredMilestones is unchanged/,
-  "synthetic continuations must reuse the current manual-round card while the milestone set is unchanged");
+assert.match(server, /Retry transient transport failures/,
+  "concise server guidance must retain bounded transport retry advice");
+assert.match(server, /inspect durable state before replaying uncertain side effects/,
+  "concise server guidance must remain side-effect aware");
+assert.match(server, /CONVERSATION_CARD_PRECONDITION[\s\S]{0,1100}On the first status of a manual\/user turn, set manualTakeover=true exactly once/,
+  "the turn-control guidance must preserve the explicit first-status manual takeover");
+assert.match(server, /ROUTINE_TOOL_TURN_NOTE[\s\S]{0,350}not again after tool results or polling within that turn/,
+  "ordinary tools must not teach repeated status checks");
+assert.match(server, /status is a read-only probe and ordinary DevSpace calls do not create continuation records/,
+  "automatic continuation must remain an opt-in feature with read-only status when disabled");
+assert.match(server, /When automatic continuation is enabled[\s\S]{0,220}continuation_anchor exactly once/,
+  "anchor generation must remain a one-time operation when auto-continuation is enabled");
+assert.match(server, /Do not narrate routine status/,
+  "the normal control handshake should never be reported as user-facing work");
 assert.match(server, /sourceTool: "continuation_task", anchorMounted: false/,
   "headless continuation_task begin must never mark the visible continuation anchor as mounted");
 assert.match(server, /sourceTool: "continuation_anchor"[\s\S]{0,900}replaceActiveMilestones: true[\s\S]{0,500}anchorMounted: false/,
@@ -867,13 +875,12 @@ assert.match(coordinator, /senderTransportAvailable\(\)[\s\S]{0,1600}callSender\
   "a generic current Workspace App may run only the sender transport path after receiving a verified private capability");
 assert.match(coordinator, /if \(!state\.anchorSurface \|\| state\.anchorSuperseded\) \{[\s\S]{0,700}never arm recovery from it/,
   "teardown of a transport-only or superseded historical App must not impersonate authoritative current-card lifecycle evidence");
-assert.ok(server.includes("Every real ChatGPT thread owns one lifetime DevSpace Task Contract/taskId")
-  && server.includes("Automatic continuation is disabled by default in Portable 1.1.62")
-  && server.includes("ordinary DevSpace work must not create a continuation_anchor")
+assert.ok(server.includes("reuse the same taskId/card for unchanged milestones")
+  && server.includes("Automatic continuation is opt-in")
+  && server.includes("ordinary DevSpace calls do not create continuation records")
   && server.includes("Synthetic resumed turns omit manualTakeover")
-  && server.includes("reuse the current card while requiredMilestones is unchanged")
-  && server.includes("If a synthetic checkpoint changes requiredMilestones, the runtime rotates one new generation"),
-  "server guidance must keep task identity thread-lifetime, keep OFF headless, and preserve enabled synthetic card reuse/rotation rules");
+  && runtimeStateSource.includes("rotateContinuationManualRoundCard"),
+  "concise task guidance must retain one lifetime task, headless OFF, and generation-safe card reuse");
 assert.match(runtimeStateSource, /function anchorMountRecoveryRequired[\s\S]{0,1000}return !row\.anchor_mount_verified_at && !row\.anchor_mount_requested_at/,
   "runtime gating must permit exactly one UI-bearing anchor issuance inside the current manual user round");
 assert.match(runtimeStateSource, /Exactly one UI-bearing continuation_anchor may be issued in the current[\s\S]{0,500}new manual round explicitly rotates\/reset these[\s\S]{0,500}synthetic continuations never do/,
@@ -914,16 +921,12 @@ assert.match(coordinator, /authoritativeGeneration > surfaceGeneration\)[\s\S]{0
 const attemptContinuationSource = coordinator.match(/async function attemptContinuation\([\s\S]*?\n  async function supervisorTickImpl/)?.[0] ?? "";
 assert.match(attemptContinuationSource, /if \(!senderTransportAvailable\(\)\) return false;[\s\S]*callSender\("claim"[\s\S]*callSender\("authorize-delivery"/,
   "READY delivery requires a current local sender plus server claim and final authorization, without redundant pre-claim RPCs");
-assert.ok(server.includes("Later new work reactivates that taskId with continuation_task action=begin")
-  || server.includes("Later user work reactivates the same taskId through continuation_task begin"),
-  "server instructions must keep one thread-lifetime taskId across sequential user tasks");
-assert.ok(server.includes("Later new work reactivates that taskId with continuation_task action=begin")
-  && server.includes("Automatic continuation is disabled by default in Portable 1.1.62")
-  && server.includes("When the switch is enabled")
-  && server.includes("All card generations reuse the same lifetime taskId"),
-  "a completed lifetime ledger must reactivate the same taskId while anchor generations remain conditional on the enabled policy");
-assert.match(server, /continue\/resume reuses unfinished milestones/,
-  "continue/resume must reuse unfinished milestones instead of manufacturing duplicate work items");
+assert.match(runtimeStateSource, /ensureContinuationTaskContract/,
+  "the same lifetime task must remain addressable across sequential user tasks");
+assert.match(server, /reuse the same taskId\/card for unchanged milestones/,
+  "the model-facing protocol must explicitly reuse the lifetime taskId and card");
+assert.match(runtimeStateSource, /manualMilestoneSetChanged/,
+  "new milestones must be tracked without inventing a shadow lifetime task");
 assert.match(coordinator, /TRANSIENT_RETRY_DELAYS_MS = \[0, 500, 1_500, 3_000, 5_000\]/,
   "resumed-turn MCP readiness retry must cover roughly 30 seconds instead of the old ~8-second window");
 assert.match(coordinator, /supervisorTickInFlight[\s\S]{0,1200}supervisorTickImpl/,

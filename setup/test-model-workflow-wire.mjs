@@ -135,7 +135,11 @@ try{
     }
     const readTool=tools.find(x=>["read","read_file"].includes(x.name));
     assert.ok(readTool,"Missing read tool");
-    assert.match(readTool.description,/CONVERSATION-CARD PRECONDITION/);
+    assert.match(readTool.description,/Internal protocol: check status once at the start of each NEW assistant turn/);
+    assert.doesNotMatch(readTool.description,/CONVERSATION-CARD PRECONDITION/);
+    assert.doesNotMatch(readTool.description,/manualRoundCardRequired\/milestoneCardRequired/);
+    assert.ok(readTool.description.length<1600,
+        "a routine tool should not duplicate the whole task control contract");
     const hostCommandTool=tools.find(x=>["exec_command","bash"].includes(x.name));
     assert.ok(hostCommandTool,
         "Missing command tool in the selected DevSpace tool mode");
