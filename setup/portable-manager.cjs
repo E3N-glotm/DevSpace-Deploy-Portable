@@ -7,7 +7,7 @@ const childProcess = require("child_process");
 const {remoteSshAdminFactory} = require("./remote-ssh-admin.cjs");
 const reverseTunnel = require("./ssh-reverse-tunnel.cjs");
 const {validateAgentUrl,validateLanSettings,agentNetworkPath,readAgentNetwork,
-  prepareLanBindings,lanAgentEndpointEnabled,resolveLanControllerAddress} = require("./agent-network.cjs");
+  prepareLanBindings,reconcileLanBindings,resolveRecoveryLanAddress,lanAgentEndpointEnabled,resolveLanControllerAddress} = require("./agent-network.cjs");
 const os = require("os");
 const http = require("http");
 const dns = require("dns").promises;
@@ -84,7 +84,7 @@ const TASK_TUNNEL = "DevSpace Portable Tunnel";
 const LEGACY_TASK_NGROK = "DevSpace Portable ngrok Tunnel";
 const LOCAL_RESTART_TASK_PREFIX = "DevSpace Portable Local Restart ";
 const PORTABLE_VERSION = "1.1.70";
-const PORTABLE_DEV_ITERATION = "dev5";
+const PORTABLE_DEV_ITERATION = "dev6";
 const PORTABLE_DISPLAY_VERSION = PORTABLE_DEV_ITERATION
   ? `${PORTABLE_VERSION} ${PORTABLE_DEV_ITERATION}`
   : PORTABLE_VERSION;
@@ -2146,8 +2146,8 @@ async function runRemoteAgentAdmin(action, payload = {}) {
 }
 
 async function runRemoteSshAdmin(action, payload = {}) {
-  const key=String(payload.key||"");
-  if(!key||!["tunnel-start","tunnel-stop","recover","switch-network","deploy"].includes(action))
+  const key=action==="auto-recover"?"__devspace_network_auto_recover__":String(payload.key||"");
+  if(!key||!["tunnel-start","tunnel-stop","recover","switch-network","deploy","auto-recover"].includes(action))
     return runRemoteSshAdminInner(action,payload);
   const lock=path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".transaction");
   fs.mkdirSync(path.dirname(lock),{recursive:true});
@@ -2184,11 +2184,48 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     return reverseTunnel.stopTunnel(ROOT,String(payload.key||""),{disable:true});
   }
   if(action==="tunnel-reconcile")return reverseTunnel.reconcile(ROOT);
+  if(action==="auto-recover"){
+    const profiles=(await service.handle("list",{})).profiles||[];
+    const agents=(await runRemoteAgentAdmin("list",{})).agents||[];
+    const file=path.join(RUN_DIR,"agent-network-recovery.json");
+    const interfaces=os.networkInterfaces();
+    const eligibleProfiles=profiles.filter(p=>p.autoRecover&&agents.some(a=>a.status!=="revoked"&&(p.key===a.id||p.key==="name:"+a.name)));
+    const routes=await Promise.all(eligibleProfiles.slice(0,32).sort((a,b)=>a.key.localeCompare(b.key)).map(async p=>{
+      let address="";
+      try{address=await resolveRecoveryLanAddress(p.host,p.port,interfaces);}catch{}
+      return [p.key,address];
+    }));
+    const network=JSON.stringify({interfaces:Object.entries(interfaces).sort(([a],[b])=>a.localeCompare(b))
+      .map(([name,entries])=>[name,entries.filter(x=>x.family==="IPv4").map(x=>x.address+"/"+(x.netmask||"")).sort()]),
+      routes});
+    let previous={};
+    try{previous=readJson(file,{})||{};}catch{}
+    const state=previous.network===network?previous:{network,attempts:{}};
+    state.attempts||={};
+    const eligible=agents.filter(a=>a.status==="offline"&&profiles.some(p=>p.autoRecover&&(p.key===a.id||p.key==="name:"+a.name)))
+      .sort((a,b)=>(state.attempts[a.id]?.at||0)-(state.attempts[b.id]?.at||0));
+    const agent=eligible.find(a=>Date.now()-(state.attempts[a.id]?.at||0)>=120000);
+    if(!agent)return {ok:true,attempted:0};
+    const profile=profiles.find(p=>p.autoRecover&&(p.key===agent.id||p.key==="name:"+agent.name));
+    state.attempts[agent.id]={at:Date.now(),status:"recovering"};
+    writeJson(file,state);
+    try{
+      const result=await runRemoteSshAdmin("recover",{key:profile.key,agentId:agent.id,
+        installRoot:agent.installRoot||"",writableRoots:agent.writableRoots||agent.allowedRoots||[]});
+      state.attempts[agent.id]={at:Date.now(),status:result?.ok?"online":"pending"};
+    }catch(error){
+      state.attempts[agent.id]={at:Date.now(),status:"retry",
+        code:require("./ssh-error-codes.cjs").sshFailureCode(error)};
+    }
+    writeJson(file,state);
+    return {ok:true,attempted:1,status:state.attempts[agent.id].status};
+  }
   if(action==="tunnel-start"){
     const key=String(payload.key||"");
-    const local=validateAgentUrl(payload.localServerUrl,"lan");
     const config=readAgentNetwork(ROOT);
-    if(!lanAgentEndpointEnabled(config,local))
+    const loopback=payload.localServerUrl===("http://127.0.0.1:"+config.port);
+    const local=loopback?payload.localServerUrl:validateAgentUrl(payload.localServerUrl,"lan");
+    if(!config.enabled||(!loopback&&!lanAgentEndpointEnabled(config,local)))
       throw new Error("SSH reverse tunnel requires an enabled, matching Windows Agent-only LAN gateway.");
     const destination=new URL(local);
     const existing=reverseTunnel.entries(ROOT).tunnels[key];
@@ -2196,7 +2233,10 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     const pending=readJson(recoveryFile,null);
     const original=pending?.previous?.key===key?pending.previous:existing;
     let spec=reverseTunnel.validateSpec({key,remotePort:existing?.remotePort||service.pickReversePort(key),
-      localHost:destination.hostname,localPort:Number(destination.port),enabled:true});
+      // The actual SSH target has always been loopback. Avoid restarting an
+      // existing tunnel solely because its informational private IP changed.
+      localHost:existing?.localPort===Number(destination.port)?existing.localHost:destination.hostname,
+      localPort:Number(destination.port),enabled:true});
     const verify=async()=>{
       let probes=0;
       for(let i=0;i<12;i++){
@@ -2298,28 +2338,84 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     if(!desired&&mode==="internet")desired=String(readJson(CONFIG_FILE,{}).publicBaseUrl||"");
     const prepareReverse=async()=>{
       const gateway=readAgentNetwork(ROOT);
-      // SSH forwarding reaches the approved Agent-only loopback listener.
-      // Reuse an already configured private binding; do not open a new NIC
-      // or restart the Windows controller from an automatic recovery.
-      const host=existing?.localHost;
-      const active=Object.values(os.networkInterfaces()).flat().filter(x=>x?.family==="IPv4"&&!x.internal);
-      const approved=active.find(x=>gateway.bindHosts.includes(x.address))?.address||
-        (gateway.bindHosts.includes("0.0.0.0")?active.find(x=>/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(x.address))?.address:null);
-      const candidate=host&&lanAgentEndpointEnabled(gateway,`http://${host}:${gateway.port}`)?host:approved;
-      if(!gateway.enabled||!candidate)throw new Error("No approved Agent-only LAN gateway for SSH reverse recovery.");
-      const tunnel=await runRemoteSshAdminInner("tunnel-start",{key,localServerUrl:`http://${candidate}:${gateway.port}`});
+      if(!gateway.enabled)throw new Error("No approved Agent-only gateway for SSH reverse recovery.");
+      const tunnel=await runRemoteSshAdminInner("tunnel-start",{key,localServerUrl:"http://127.0.0.1:"+gateway.port});
       mode="ssh-reverse";desired=tunnel.serverUrl;
     };
-    if(mode==="ssh-reverse")await prepareReverse();
-    else if(desired){
-      try{await service.handle("probe",{...payload,connectionMode:mode,serverUrl:desired});}
-      catch(error){
-        // Only a controller route failure permits transport fallback. SSH
-        // authentication, host identity and enrolled-state errors fail closed.
-        if(!/远程 Linux 无法连接 Agent 服务入口|DEVSPACE_AGENT_WS_NOT_UPGRADED|SSH_CONTROLLER_UNREACHABLE/.test(String(error?.message||"")))throw error;
-        await prepareReverse();
+    const recoverable=error=>/远程 Linux 无法连接 Agent 服务入口|DEVSPACE_AGENT_WS_NOT_UPGRADED|SSH_CONTROLLER_UNREACHABLE/.test(String(error?.message||""));
+    const probe=async(url,kind)=>{
+      await service.handle("probe",{...payload,connectionMode:kind,serverUrl:url});
+      return true;
+    };
+    const preferredMode=payload.connectionMode||preference.preferredMode||actual.connectionMode||mode;
+    const tryLan=async()=>{
+      const gateway=readAgentNetwork(ROOT);
+      if(!gateway.enabled)return false;
+      const interfaces=os.networkInterfaces();
+      const active=new Set(Object.values(interfaces).flat().filter(x=>x?.family==="IPv4"&&!x.internal).map(x=>x.address));
+      // Never send an Agent back to a stale address now owned by another PC.
+      let currentLan="";
+      if(desired&&mode==="lan")try{currentLan=validateAgentUrl(desired,"lan");}catch{}
+      if(currentLan&&active.has(new URL(currentLan).hostname)&&lanAgentEndpointEnabled(gateway,currentLan)){
+        try{await probe(currentLan,"lan");desired=currentLan;return true;}catch(error){if(!recoverable(error))throw error;}
       }
-    }
+      const profiles=(await service.handle("list",{})).profiles||[];
+      const profile=profiles.find(p=>p.key===key);
+      if(!profile||profile.autoRecover!==true)return false;
+      let address;
+      try{address=await resolveRecoveryLanAddress(profile.host,profile.port,interfaces);}
+      catch{return false;}
+      const latestGateway=readAgentNetwork(ROOT);
+      if(!latestGateway.enabled||latestGateway.port!==gateway.port)return false;
+      const plan=reconcileLanBindings(latestGateway,address,os.networkInterfaces());
+      if(plan.changed){
+        writeJson(agentNetworkPath(ROOT),plan.settings);
+        restrictAcl(agentNetworkPath(ROOT));
+      }
+      const candidate=validateAgentUrl("http://"+address+":"+gateway.port,"lan");
+      // The live gateway watches the atomic configuration. Verify the actual
+      // remote WebSocket route after the new bind has had time to appear.
+      let reached=false;
+      try{
+        for(let attempt=0;attempt<3;attempt++){
+          try{await probe(candidate,"lan");mode="lan";desired=candidate;reached=true;return true;}
+          catch(error){if(!recoverable(error))throw error;}
+          await new Promise(resolve=>setTimeout(resolve,2500));
+        }
+        return false;
+      }finally{
+        if(!reached&&plan.changed&&JSON.stringify(readAgentNetwork(ROOT))===JSON.stringify(plan.settings)){
+          writeJson(agentNetworkPath(ROOT),latestGateway);
+          restrictAcl(agentNetworkPath(ROOT));
+        }
+      }
+    };
+    const tryPublic=async()=>{
+      const publicUrl=String(readJson(CONFIG_FILE,{}).publicBaseUrl||"");
+      let candidate;
+      try{candidate=validateAgentUrl(publicUrl,"internet");}catch{return false;}
+      try{await probe(candidate,"internet");mode="internet";desired=candidate;return true;}
+      catch(error){if(!recoverable(error))throw error;return false;}
+    };
+    const reverseOrPublic=async()=>{
+      try{await prepareReverse();}
+      catch(error){
+        // Do not bypass host-key/authentication/identity or unsafe-bind
+        // failures. A verified controller route is the only fallback.
+        if(!/SSH_REVERSE_FORWARD_UNAVAILABLE|No approved Agent-only gateway/.test(String(error?.message||"")))throw error;
+        if(!await tryPublic())throw error;
+      }
+    };
+    if(mode==="lan"||(!payload.connectionMode&&preferredMode==="lan")){
+      if(!await tryLan())await reverseOrPublic();
+    }else if(mode==="internet"||(!payload.connectionMode&&preferredMode==="internet")){
+      let restored=false;
+      if(mode==="internet"&&desired){
+        try{await probe(desired,"internet");restored=true;}
+        catch(error){if(!recoverable(error))throw error;}
+      }
+      if(!restored&&!await tryPublic())await prepareReverse();
+    }else await reverseOrPublic();
     const recoveryFile=path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".recovery.json");
     const pending=mode==="ssh-reverse"?readJson(recoveryFile,null):null;
     let result;
@@ -2334,7 +2430,7 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     }
     if(result?.ok&&desired){
       const latest=readJson(path.join(CONFIG_DIR,"agent-connections.json"),{});
-      latest[agentId]={connectionMode:mode,serverUrl:desired};
+      latest[agentId]={connectionMode:mode,serverUrl:desired,preferredMode};
       writeJson(path.join(CONFIG_DIR,"agent-connections.json"),latest);
       restrictAcl(path.join(CONFIG_DIR,"agent-connections.json"));
       if(pending)fs.rmSync(recoveryFile,{force:true});
@@ -2370,7 +2466,7 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     if(result?.ok&&rollback)fs.rmSync(recoveryFile,{force:true});
     if(result?.ok){
       const store=readJson(path.join(CONFIG_DIR,"agent-connections.json"),{});
-      store[String(payload.agentId)]={connectionMode:mode,serverUrl:desired};
+      store[String(payload.agentId)]={connectionMode:mode,serverUrl:desired,preferredMode:mode};
       writeJson(path.join(CONFIG_DIR,"agent-connections.json"),store);
       restrictAcl(path.join(CONFIG_DIR,"agent-connections.json"));
     }
@@ -2379,7 +2475,7 @@ async function runRemoteSshAdminInner(action, payload = {}) {
   const result=await service.handle(action,payload);
   if(action==="deploy" && result?.ok && payload.connectionMode==="ssh-reverse" && result.agent?.id){
     const store=readJson(path.join(CONFIG_DIR,"agent-connections.json"),{});
-    store[String(result.agent.id)]={connectionMode:"ssh-reverse",serverUrl:payload.serverUrl};
+    store[String(result.agent.id)]={connectionMode:"ssh-reverse",serverUrl:payload.serverUrl,preferredMode:"ssh-reverse"};
     writeJson(path.join(CONFIG_DIR,"agent-connections.json"),store);
     restrictAcl(path.join(CONFIG_DIR,"agent-connections.json"));
   }
@@ -2407,8 +2503,8 @@ function agentNetworkSet(payload){
   fs.mkdirSync(CONFIG_DIR,{recursive:true});
   writeJson(agentNetworkPath(ROOT),settings);
   restrictAcl(agentNetworkPath(ROOT));
-  return {ok:true,settings,restartRequired:true,
-    notice:"Restart the local MCP service to apply the dedicated LAN Agent listener. The public MCP listener stays on 127.0.0.1."};
+  return {ok:true,settings,restartRequired:false,hotReloadRequired:true,
+    notice:"The running Agent-only gateway reloads its bindings automatically. The public MCP listener stays on 127.0.0.1."};
 }
 async function agentNetworkPrepare(payload){
   const sshHost=String(payload.host||"").trim();
@@ -2422,15 +2518,33 @@ async function agentNetworkPrepare(payload){
   const address=await resolveLanControllerAddress(sshHost,portNumber,os.networkInterfaces(),preferred);
   const port=previous.port;
   const serverUrl=validateAgentUrl(`http://${address}:${port}`,"lan");
-  const {settings:requested,restartRequired}=prepareLanBindings(previous,address);
+  const {settings:requested,changed:bindingChanged}=previous.enabled
+    ?reconcileLanBindings(previous,address,os.networkInterfaces())
+    :{settings:prepareLanBindings(previous,address).settings,changed:true};
+  const restartRequired=false;
   if(requested.port===Number(readJson(CONFIG_FILE,{}).port||7676))
     throw new Error("局域网 Agent 端口不能与 MCP 端口相同。");
-  if(restartRequired){
+  if(bindingChanged){
     fs.mkdirSync(CONFIG_DIR,{recursive:true});
     writeJson(agentNetworkPath(ROOT),requested);
     restrictAcl(agentNetworkPath(ROOT));
   }
-  return {ok:true,serverUrl,restartRequired,port,
+  if(bindingChanged){
+    // Wait for the running gateway to apply the new bind. This avoids racing
+    // immediate onboarding against the five-second gateway reload loop.
+    const deadline=Date.now()+12000;
+    let ready=false;
+    do{
+      ready=await new Promise(resolve=>{
+        const req=http.get(serverUrl+"/agent/v1/install.sh",res=>{res.resume();resolve(res.statusCode===200);});
+        req.setTimeout(1200,()=>req.destroy());
+        req.on("error",()=>resolve(false));
+      });
+      if(!ready)await new Promise(resolve=>setTimeout(resolve,400));
+    }while(!ready&&Date.now()<deadline);
+    if(!ready)throw new Error("Agent-only gateway hot reload did not establish the requested listener.");
+  }
+  return {ok:true,serverUrl,restartRequired,hotReloadRequired:bindingChanged,port,
     bindHost:requested.bindHost,bindHosts:requested.bindHosts};
 }
 async function agentNetworkSuggest(payload){
@@ -5002,7 +5116,7 @@ async function main() {
       stdoutJson(await runRemoteAgentAdmin("delete", await readStdinJson()));
     } else if (command.startsWith("remote-ssh-") &&
       new Set(["list", "save", "test", "probe", "deploy", "recover", "switch-network", "delete",
-        "tunnel-start","tunnel-stop","tunnel-status","tunnel-reconcile","connectivity",
+        "tunnel-start","tunnel-stop","tunnel-status","tunnel-reconcile","connectivity","auto-recover",
         "hostkey-inspect", "hostkey-approve"]).has(command.slice("remote-ssh-".length))) {
       try {
         stdoutJson(await runRemoteSshAdmin(command.slice("remote-ssh-".length), await readStdinJson()));

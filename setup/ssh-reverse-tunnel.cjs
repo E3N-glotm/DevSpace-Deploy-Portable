@@ -36,7 +36,7 @@ function validateSpec(spec) {
   const key=String(spec?.key||"");
   keyId(key);
   const remotePort=Number(spec.remotePort),localPort=Number(spec.localPort);
-  if(!privateIpv4(spec.localHost)||!Number.isInteger(localPort)||localPort<1024||localPort>65535
+  if((spec.localHost!=="127.0.0.1"&&!privateIpv4(spec.localHost))||!Number.isInteger(localPort)||localPort<1024||localPort>65535
     ||!Number.isInteger(remotePort)||remotePort<1024||remotePort>65535)
     throw new Error("Reverse tunnel requires a private Windows Agent gateway and non-privileged ports.");
   const serverUrl=validateAgentUrl(`http://127.0.0.1:${remotePort}`,"ssh-reverse");

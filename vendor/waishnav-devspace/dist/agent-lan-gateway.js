@@ -1,7 +1,9 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,12 +36,12 @@ export function readLanGatewayConfig(config) {
   return {enabled:true,port,host:hosts[0],hosts};
 }
 export async function startAgentLanGateway(config,remoteAgents,{retryMs=5000}={}) {
-  const lan=readLanGatewayConfig(config);
-  if(!lan.enabled)return null;
+  let lan={enabled:false};
+  try{lan=readLanGatewayConfig(config);}catch(error){console.warn("Agent LAN configuration unavailable:",error.code||"invalid configuration");}
   // SSH reverse forwarding is local to this machine. An Agent-only
   // loopback listener lets existing configured tunnels survive NIC changes
   // without binding any newly discovered external address.
-  const bindHosts=lan.hosts.includes("0.0.0.0")?lan.hosts:[...lan.hosts,"127.0.0.1"];
+
   const dir=fileURLToPath(new URL("./linux-agent/",import.meta.url));
   const handleRequest=(req,res)=>{
     const paths=new Map([
@@ -54,18 +56,67 @@ export async function startAgentLanGateway(config,remoteAgents,{retryMs=5000}={}
     res.end(data);
   };
   const servers=new Map(), reported=new Map();
-  let closed=false, inFlight=null;
+  let closed=false, inFlight=null, recoveryChild=null, lastRecovery=0;
   const closeServer=server=>new Promise((resolve,reject)=>{
     if(!server.listening){resolve();return;}
     server.close(error=>error?reject(error):resolve());
   });
+  // Retire only the obsolete listener and its own sockets. The main MCP
+  // listener and all other Agent connections remain untouched.
+  const retire=(host,entry)=>{
+    servers.delete(host);
+    if(remoteAgents.httpServers?.has(entry.server)){
+      entry.server.off("upgrade",remoteAgents.httpServers.get(entry.server));
+      remoteAgents.httpServers.delete(entry.server);
+    }
+    for(const socket of entry.sockets)socket.destroy();
+    return closeServer(entry.server).catch(()=>{});
+  };
+  const portableRoot=resolve(config.stateDir,"..","..");
+  const manager=join(portableRoot,"setup","portable-manager.cjs");
+  const recover=()=>{
+    if(closed||process.platform!=="win32"||recoveryChild||
+      !existsSync(manager)||!existsSync(join(portableRoot,"data","remote-agent-ssh-profiles.json"))||
+      Date.now()-lastRecovery<30000)return;
+    lastRecovery=Date.now();
+    // Runs in a separate process so SSH timeouts never block MCP requests.
+    const child=spawn(process.execPath,[manager,"remote-ssh-auto-recover"],{
+      cwd:portableRoot,windowsHide:true,stdio:["ignore","ignore","ignore"],env:process.env
+    });
+    recoveryChild=child;
+    child.once("error",()=>{if(recoveryChild===child)recoveryChild=null;});
+    child.once("exit",()=>{if(recoveryChild===child)recoveryChild=null;});
+  };
   const reconcile=()=>{
     if(closed)return Promise.resolve();
     if(inFlight)return inFlight;
     inFlight=(async()=>{
+      // The atomic settings file is the desired state, not a startup-only
+      // snapshot. On malformed/transient reads keep the last known-good state.
+      try{
+        const next=readLanGatewayConfig(config);
+        if(next.enabled&&Number(config.port)===next.port)throw new Error("Agent gateway port conflicts with MCP");
+        lan=next;
+      }catch(error){
+        console.warn("Agent LAN config reload failed:",error.code||"invalid configuration");return;
+      }
+      const bindHosts=!lan.enabled?[]:lan.hosts.includes("0.0.0.0")?lan.hosts:[...lan.hosts,"127.0.0.1"];
+      const localIps=new Set(Object.values(networkInterfaces()).flat().filter(i=>i?.family==="IPv4").map(i=>i.address));
+      const available=host=>host==="0.0.0.0"||host==="127.0.0.1"||localIps.has(host);
+      for(const [host,entry] of servers){
+        if(!bindHosts.includes(host)||entry.port!==lan.port||!available(host))await retire(host,entry);
+      }
+      for(const host of reported.keys())if(!bindHosts.includes(host))reported.delete(host);
       for(const host of bindHosts){
         if(closed||servers.has(host))continue;
-        const server=createServer(handleRequest);
+        if(!available(host)){
+          if(reported.get(host)!=="EADDRNOTAVAIL")
+            console.warn("Agent LAN interface unavailable (retrying): "+host+":"+lan.port+" (EADDRNOTAVAIL)");
+          reported.set(host,"EADDRNOTAVAIL");
+          continue;
+        }
+        const server=createServer(handleRequest),sockets=new Set();
+        server.on("connection",socket=>{sockets.add(socket);socket.once("close",()=>sockets.delete(socket));});
         try{
           await new Promise((resolve,reject)=>{
             server.once("error",reject);
@@ -73,7 +124,7 @@ export async function startAgentLanGateway(config,remoteAgents,{retryMs=5000}={}
           });
           remoteAgents.attachHttpServer(server,{lan:true});
           server.on("error",error=>console.warn("Agent LAN listener error:",host,error.code||"error"));
-          servers.set(host,server);
+          servers.set(host,{server,sockets,port:lan.port});
           reported.delete(host);
           console.log("Agent-only LAN gateway listening on "+host+":"+lan.port);
         }catch(error){
@@ -85,6 +136,7 @@ export async function startAgentLanGateway(config,remoteAgents,{retryMs=5000}={}
           }
         }
       }
+      try{recover();}catch(error){console.warn("Agent recovery launch failed:",error.code||"error");}
     })().finally(()=>{inFlight=null;});
     return inFlight;
   };
@@ -92,11 +144,11 @@ export async function startAgentLanGateway(config,remoteAgents,{retryMs=5000}={}
   const timer=setInterval(()=>void reconcile().catch(error=>console.warn("Agent LAN reconciliation failed:",error.code||"error")),retryMs);
   timer.unref?.();
   return {
-    status:()=>({configured:lan.hosts,active:[...servers.keys()],unavailable:[...reported.keys()]}),
+    status:()=>({configured:lan.hosts||[],active:[...servers.keys()],unavailable:[...reported.keys()]}),
     reconcile,
     close(callback){
       closed=true;clearInterval(timer);
-      void Promise.resolve(inFlight).then(()=>Promise.all([...servers.values()].map(closeServer)))
+      void Promise.resolve(inFlight).then(()=>Promise.all([...servers.values()].map(entry=>closeServer(entry.server))))
         .then(()=>callback?.(),error=>callback?.(error));
     }
   };

@@ -98,14 +98,11 @@ let computerUseIndicator;
 let shutdownStarted = false;
 let selectedPluginSource = '';
 let selectedPluginExport = '';
-let remoteAutoRecoverTimer;
-let remoteAutoRecoverBusy = false;
 let trayIcon = null;
 let trayTransition = false;
 let closePromptOpen = false;
 let allowWindowClose = false;
 let trayNoticeShown = false;
-const remoteLastAttempt = new Map();
 const navigationSmokeMode = process.argv.includes('--devspace-ui-navigation-smoke');
 const closeSmokeMode = process.argv.includes('--devspace-ui-close-smoke');
 const smokeMode = process.argv.includes('--devspace-ui-smoke') || navigationSmokeMode || closeSmokeMode;
@@ -622,47 +619,6 @@ async function ensureComputerUseLease() {
   if(!computerUseLeaseId)throw new Error('本地桌面控制服务未返回有效租约。');
   return lease;
 }
-async function recoverOfflineAgents() {
-  // Former WinForms performed this while its window was running. The new UI
-  // preserves the opt-in per-profile policy, but only for this installation's
-  // healthy service; an E-drive preview cannot act on D-live Agents.
-  if (smokeMode || closing || remoteAutoRecoverBusy || activeOperation
-    || currentStatus.localHealthy !== true
-    || !fs.existsSync(path.join(ROOT,"data","remote-agent-ssh-profiles.json"))) return;
-  try { assertNoForeignServiceOwnership(); } catch { return; }
-  remoteAutoRecoverBusy = true;
-  try {
-    // If the UI was closed or the machine rebooted, relaunch configured SSH
-    // supervisors before attempting to restart an existing remote Agent.
-    await runManager('remote-ssh-tunnel-reconcile',{},20_000).catch(()=>{});
-    const stored = await runManager('remote-ssh-list', {}, 20_000);
-    const profiles = Array.isArray(stored.profiles) ? stored.profiles : [];
-    if (!profiles.some(p=>p.autoRecover)) return;
-    const status = await runManager('remote-agent-list', {}, 30_000);
-    for (const agent of status.agents || []) {
-      if (closing || activeOperation) break;
-      if (String(agent.status||'').toLowerCase() !== 'offline' || !agent.id) continue;
-      const profile=profiles.find(p=>p.autoRecover && (
-        p.key===agent.id || p.key===('name:'+String(agent.name||''))));
-      if (!profile) continue;
-      const now=Date.now(), last=remoteLastAttempt.get(agent.id)||0;
-      if (now-last < 120_000) continue;
-      remoteLastAttempt.set(agent.id,now);
-      // Recover an existing verified state only. Never auto-enroll a new
-      // identity or kill other users' Python/Agent processes in the background.
-      try {
-        await runManager('remote-ssh-recover',{
-          key:profile.key,agentId:agent.id,
-          installRoot:agent.installRoot||'',
-          writableRoots:agent.writableRoots||agent.allowedRoots||[],
-        },420_000);
-      } catch {
-        // Manual SSH management exposes the failed state; automatic recovery
-        // must neither silently reinstall nor leak SSH diagnostics to React.
-      }
-    }
-  } catch {} finally { remoteAutoRecoverBusy = false; }
-}
 function createWindow() {
   const main = new BrowserWindow({
     width: 1220, height: 820, minWidth: 860, minHeight: 640,
@@ -1011,7 +967,6 @@ app.whenReady().then(() => {
         });
       },500);
     }
-    remoteAutoRecoverTimer=setInterval(()=>recoverOfflineAgents().catch(()=>{}),120_000);
     if(readJson(path.join(CONFIG,'deployment.json')).features?.computerUse){
       ensureComputerUseLease().catch(()=>{ computerUseLeaseId=''; });
     }
@@ -1032,7 +987,6 @@ app.on('before-quit', (event) => {
   if (computerUseHeartbeat) clearInterval(computerUseHeartbeat);
   if (computerUseIndicatorTimer) clearInterval(computerUseIndicatorTimer);
   computerUseIndicator?.dispose();
-  if (remoteAutoRecoverTimer) clearInterval(remoteAutoRecoverTimer);
   for (const watcher of watchers) watcher.close();
   if (trayIcon) { trayIcon.destroy(); trayIcon = null; }
   // The native file-queue broker must not retain input privileges after the

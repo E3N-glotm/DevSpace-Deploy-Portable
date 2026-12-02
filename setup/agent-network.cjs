@@ -71,6 +71,24 @@ function prepareLanBindings(previousSettings,address) {
     JSON.stringify(previousHosts)!==JSON.stringify(settings.bindHosts)};
 }
 
+// Auto-recovery only adds a private address selected by the OS route to an
+// already enrolled SSH profile. Drop dead bindings, never expand to wildcard.
+function reconcileLanBindings(previousSettings,address,interfaces=os.networkInterfaces()) {
+  const previous=validateLanSettings(previousSettings);
+  if(!previous.enabled)throw new Error("Agent LAN gateway is disabled.");
+  const active=new Set(Object.values(interfaces).flat().filter(i=>i?.family==="IPv4"&&!i.internal&&privateIpv4(i.address)).map(i=>i.address));
+  if(!active.has(address))throw new Error("Selected Agent route is not an active private IPv4 address.");
+  if(previous.bindHosts.includes("0.0.0.0"))return {settings:previous,changed:false};
+  const bindHosts=[...new Set([...previous.bindHosts.filter(h=>active.has(h)),address])];
+  const settings=validateLanSettings({...previous,bindHosts});
+  return {settings,changed:JSON.stringify(previous.bindHosts)!==JSON.stringify(bindHosts)};
+}
+async function resolveRecoveryLanAddress(host,port,interfaces=os.networkInterfaces(),probe=localRouteAddress) {
+  const active=Object.values(interfaces).flat().filter(i=>i?.family==="IPv4"&&!i.internal&&privateIpv4(i.address));
+  const address=await probe(host,port);
+  if(!active.some(i=>i.address===address))throw new Error("SSH route has no active private IPv4 address.");
+  return address;
+}
 function lanAgentEndpointEnabled(settings,url) {
   const lan=validateLanSettings(settings);
   const origin=validateAgentUrl(url,"lan");
@@ -123,4 +141,4 @@ async function resolveLanControllerAddress(host,port=22,interfaces=os.networkInt
   return lanControllerAddress(host,interfaces,preferred);
 }
 module.exports={privateIpv4,validateAgentUrl,validateLanSettings,agentNetworkPath,readAgentNetwork,
-  prepareLanBindings,lanAgentEndpointEnabled,lanControllerAddress,resolveLanControllerAddress};
+  prepareLanBindings,reconcileLanBindings,resolveRecoveryLanAddress,lanAgentEndpointEnabled,lanControllerAddress,resolveLanControllerAddress};

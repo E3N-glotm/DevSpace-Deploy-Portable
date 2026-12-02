@@ -46,6 +46,7 @@ function fixture(name,{entry=spec(19390),actualUrl=oldUrl,actualMode="ssh-revers
     handle:async(action,payload)=>{
       trace.push([action,payload.serverUrl]);
       if(action==="inspect-network")return {...remote};
+      if(action==="list")return {profiles:[]};
       if(action==="probe"){
         if(probeError)throw Error(probeError);
         return {ok:true};

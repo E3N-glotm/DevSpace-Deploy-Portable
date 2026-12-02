@@ -110,7 +110,7 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
   }
   function launchReverseSsh(key,{remotePort,localHost,localPort}) {
     const {privateIpv4}=require("./agent-network.cjs");
-    if(!privateIpv4(localHost)||!Number.isInteger(localPort)||localPort<1024||localPort>65535
+    if((localHost!=="127.0.0.1"&&!privateIpv4(localHost))||!Number.isInteger(localPort)||localPort<1024||localPort>65535
       ||!Number.isInteger(remotePort)||remotePort<1024||remotePort>65535)
       throw new Error("Invalid restricted SSH reverse tunnel forwarding configuration.");
     const {executable,args,env}=sshConnection(find(key));
