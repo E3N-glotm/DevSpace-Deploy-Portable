@@ -84,6 +84,7 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     const result=cp.spawnSync(executable,args,{cwd:root,input:String(script).replace(/\r\n?/g,"\n")+"\n",
       encoding:"utf8",windowsHide:true,timeout,maxBuffer:1024*1024,env});
     if(result.error)throw new Error("SSH execution timed out or failed to start.");
+    if(result.status===255)throw new Error("SSH transport failed: "+String(result.stderr||result.stdout||"").slice(-450));
     return {exitCode:result.status,output:String(result.stdout||"").slice(-6000),
       error:String(result.stderr||"").slice(-3000)};
   }
@@ -149,14 +150,18 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       "PY",
     ].join("\n");
     const out=execute(find(key),script,24000);
-    if(out.exitCode!==0||!out.output.includes("DEVSPACE_REVERSE_LOOPBACK_OK"))
+    if(out.output.includes("DEVSPACE_REVERSE_BOUND_NONLOOPBACK"))
       throw new Error("SSH_REVERSE_FORWARD_UNSAFE_BINDING: Remote SSH port is not restricted to loopback.");
+    if(out.exitCode===4&&out.output.includes("DEVSPACE_REVERSE_NO_LISTENER"))
+      throw new Error("SSH_REVERSE_NO_LISTENER: Remote loopback port is not listening.");
+    if(out.exitCode!==0||!out.output.includes("DEVSPACE_REVERSE_LOOPBACK_OK"))
+      throw new Error("SSH_REVERSE_PROBE_FAILED: Cannot verify remote loopback listener.");
     return true;
   }
-  function pickReversePort(key,existingPort=0) {
+  function pickReversePort(key,existingPort=0,excluded=[]) {
     const profile=find(key);
     const start=18700+(crypto.createHash("sha256").update(key).digest().readUInt16BE(0)%900);
-    const candidates=existingPort?[Number(existingPort)]:Array.from({length:36},(_,i)=>18700+(start-18700+i)%900);
+    const candidates=(existingPort?[Number(existingPort)]:Array.from({length:36},(_,i)=>18700+(start-18700+i)%900)).filter(p=>!excluded.includes(p));
     const script=[
       "python3 - "+candidates.map(quote).join(" ")+" <<'PY'",
       "import socket,sys",
@@ -172,8 +177,10 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     ].join("\n");
     const out=execute(profile,script,28000);
     const port=Number(out.output.match(/^DEVSPACE_REVERSE_PORT=(\d+)$/m)?.[1]||0);
+    if(out.exitCode===3)
+      throw new Error("SSH_REVERSE_PORT_BUSY: No candidate remote loopback port is available.");
     if(out.exitCode!==0||!Number.isInteger(port)||!candidates.includes(port))
-      throw new Error("No remote loopback port is available for the SSH reverse tunnel.");
+      throw new Error("SSH_REVERSE_PORT_PROBE_FAILED: Remote bind test failed.");
     return port;
   }
   const quote=value=>"'"+String(value).replace(/'/g,"'\\''")+"'";
@@ -335,7 +342,10 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       " request='GET /agent/v1/connect HTTP/1.1\\r\\nHost: '+host+'\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: '+key+'\\r\\n\\r\\n'",
       " sock.sendall(request.encode('ascii'))",
       " line=b''",
-      " while b'\\r\\n' not in line and len(line)<1024:line+=sock.recv(128)",
+      " while b'\\r\\n' not in line and len(line)<1024:",
+      "  chunk=sock.recv(128)",
+      "  if not chunk:break",
+      "  line+=chunk",
       " status=line.split(b'\\r\\n',1)[0].decode('ascii','replace')",
       " print('DEVSPACE_AGENT_WS_STATUS='+status)",
       " if ' 101 ' not in status:raise SystemExit('DEVSPACE_AGENT_WS_NOT_UPGRADED')",
@@ -360,6 +370,21 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       await new Promise(done=>setTimeout(done,1500));
     }while(Date.now()<deadline);
     throw new Error("Agent SSH process restarted, but no new controller heartbeat was observed.");
+  }
+  function inspectAgentConnection(profile,state,agentId) {
+    const script=[
+      "set -eu",
+      "python3 - "+quote(state)+" "+quote(agentId)+" <<'PY'",
+      "import json,pathlib,sys",
+      "d=json.loads((pathlib.Path(sys.argv[1])/'config.json').read_text())",
+      "assert d.get('agentId')==sys.argv[2]",
+      "print('DEVSPACE_AGENT_NETWORK='+json.dumps({'serverUrl':str((d.get('servers') or [d.get('server')])[0]),'connectionMode':d.get('connectionMode','')}))",
+      "PY",
+    ].join("\n");
+    const result=execute(profile,script,16000);
+    const line=result.output.match(/^DEVSPACE_AGENT_NETWORK=(.+)$/m);
+    if(result.exitCode!==0||!line)throw new Error("Cannot verify existing Agent network configuration.");
+    return JSON.parse(line[1]);
   }
   function configureAgentUrl(profile,state,agentId,serverUrl,mode,restore=false) {
     const script=[
@@ -592,18 +617,35 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     if(action==="probe"){
       const agentId=String(payload.agentId||"").trim();
       if(!agentId)throw new Error("Agent ID required for an identity-fenced endpoint probe.");
-      const state=findExistingState(profile,agentId,[],String(payload.installRoot||""));
+      const state=findExistingState(profile,agentId,Array.isArray(payload.writableRoots)?payload.writableRoots.map(String):[],String(payload.installRoot||""));
       const mode=["lan","ssh-reverse"].includes(payload.connectionMode)?payload.connectionMode:"internet";
       const url=payload.serverUrl?validateAgentUrl(payload.serverUrl,mode):"";
       probeAgentEndpoint(profile,state,url);
       return {ok:true,agentId,endpointReachable:true,mode,checkedVia:"read-only SSH WebSocket HTTP 101 probe"};
+    }
+    if(action==="inspect-network"){
+      const agentId=String(payload.agentId||"").trim();
+      const state=findExistingState(profile,agentId,Array.isArray(payload.writableRoots)?payload.writableRoots.map(String):[],String(payload.installRoot||""));
+      return {ok:true,agentId,...inspectAgentConnection(profile,state,agentId)};
     }
     if(action==="recover"){
       const agentId=String(payload.agentId||"").trim();
       if(!agentId)throw new Error("Agent ID required to safely recover a remote instance.");
       const roots=Array.isArray(payload.writableRoots)?payload.writableRoots.map(String):[];
       const state=findExistingState(profile,agentId,roots,String(payload.installRoot||""));
-      probeAgentEndpoint(profile,state);
+      const desired=payload.serverUrl?validateAgentUrl(payload.serverUrl,payload.connectionMode):"";
+      if(desired){
+        const actual=inspectAgentConnection(profile,state,agentId);
+        if(actual.serverUrl!==desired||actual.connectionMode!==payload.connectionMode){
+          return handle("switch-network",{...payload,serverUrl:desired});
+        }
+        probeAgentEndpoint(profile,state,desired);
+        const current=((await remoteAdmin("list",{})).agents||[]).find(a=>a.id===agentId);
+        if(current&&["online","online-recent"].includes(String(current.status||"").toLowerCase())
+          &&Date.parse(current.lastSeenAt||"")>=Date.now()-30000
+          &&(!current.metadata?.serverUrl||current.metadata.serverUrl===desired))
+          return {ok:true,agentId,agent:current,stateVerified:true,restart:"not-needed",serverUrl:desired,connectionMode:payload.connectionMode};
+      }else probeAgentEndpoint(profile,state);
       const restartedAfter=Date.now();
       // A live but wedged Agent is the common failure case: the previous
       // restartVerifiedState returned "already-running" and did nothing.
@@ -611,16 +653,19 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       stopVerifiedState(profile,state);
       const restart=restartVerifiedState(profile,state);
       const agent=await waitForAgentHeartbeat(agentId,restartedAfter);
-      return {ok:true,restart,stateVerified:true,agentId,agent};
+      return {ok:true,restart,stateVerified:true,agentId,agent,...(desired?{serverUrl:desired,connectionMode:payload.connectionMode}:{})};
     }
     if(action==="switch-network"){
       const agentId=String(payload.agentId||"").trim();
       const mode=String(payload.connectionMode||"");
       const serverUrl=validateAgentUrl(payload.serverUrl,mode);
-      const state=findExistingState(profile,agentId,[],String(payload.installRoot||""));
+      const state=findExistingState(profile,agentId,Array.isArray(payload.writableRoots)?payload.writableRoots.map(String):[],String(payload.installRoot||""));
       probeAgentEndpoint(profile,state,serverUrl);
       // Back up the exact config before touching the process. Roll back on
       // any failure, including an unreachable new address / lost heartbeat.
+      const previous=inspectAgentConnection(profile,state,agentId);
+      if(previous.serverUrl===serverUrl&&previous.connectionMode===mode)
+        return handle("recover",{...payload,serverUrl,connectionMode:mode});
       configureAgentUrl(profile,state,agentId,serverUrl,mode);
       try{
         const restartedAfter=Date.now();
@@ -629,9 +674,13 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
         const agent=await waitForAgentHeartbeat(agentId,restartedAfter);
         return {ok:true,agentId,connectionMode:mode,serverUrl,agent};
       }catch(error){
-        configureAgentUrl(profile,state,agentId,serverUrl,mode,true);
-        stopVerifiedState(profile,state);
-        restartVerifiedState(profile,state);
+        try{
+          configureAgentUrl(profile,state,agentId,serverUrl,mode,true);
+          stopVerifiedState(profile,state);
+          restartVerifiedState(profile,state);
+        }catch(rollbackError){
+          throw new Error("SSH_AGENT_CONFIG_ROLLBACK_FAILED: "+rollbackError.message);
+        }
         throw new Error("切换连接方式失败，已恢复旧配置并重启原 Agent："+error.message);
       }
     }

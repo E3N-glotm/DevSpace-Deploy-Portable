@@ -84,7 +84,7 @@ const TASK_TUNNEL = "DevSpace Portable Tunnel";
 const LEGACY_TASK_NGROK = "DevSpace Portable ngrok Tunnel";
 const LOCAL_RESTART_TASK_PREFIX = "DevSpace Portable Local Restart ";
 const PORTABLE_VERSION = "1.1.70";
-const PORTABLE_DEV_ITERATION = "dev3";
+const PORTABLE_DEV_ITERATION = "dev5";
 const PORTABLE_DISPLAY_VERSION = PORTABLE_DEV_ITERATION
   ? `${PORTABLE_VERSION} ${PORTABLE_DEV_ITERATION}`
   : PORTABLE_VERSION;
@@ -2146,6 +2146,34 @@ async function runRemoteAgentAdmin(action, payload = {}) {
 }
 
 async function runRemoteSshAdmin(action, payload = {}) {
+  const key=String(payload.key||"");
+  if(!key||!["tunnel-start","tunnel-stop","recover","switch-network","deploy"].includes(action))
+    return runRemoteSshAdminInner(action,payload);
+  const lock=path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".transaction");
+  fs.mkdirSync(path.dirname(lock),{recursive:true});
+  let fd;
+  try{
+    try{fd=fs.openSync(lock,"wx",0o600);}
+    catch(error){
+      if(error.code!=="EEXIST")throw error;
+      const before=fs.statSync(lock,{throwIfNoEntry:false});
+      if(!before)throw new Error("SSH_RECOVERY_IN_PROGRESS: Retry after the current transaction exits.");
+      const old=Number(fs.readFileSync(lock,"utf8"));
+      let alive=true;
+      if(!Number.isInteger(old)||old<=0)alive=Date.now()-before.mtimeMs<30000;
+      else try{process.kill(old,0);}catch(e){alive=e.code!=="ESRCH";}
+      const after=fs.statSync(lock,{throwIfNoEntry:false});
+      if(alive||!after||before.ino!==after.ino||before.mtimeMs!==after.mtimeMs)
+        throw new Error("SSH_RECOVERY_IN_PROGRESS: Existing recovery transaction is still running.");
+      fs.rmSync(lock,{force:true});fd=fs.openSync(lock,"wx",0o600);
+    }
+    fs.writeFileSync(fd,String(process.pid));
+    return await runRemoteSshAdminInner(action,payload);
+  }finally{
+    if(fd!==undefined){fs.closeSync(fd);fs.rmSync(lock,{force:true});}
+  }
+}
+async function runRemoteSshAdminInner(action, payload = {}) {
   const service=remoteSshAdminFactory({
     root: ROOT, readJson, writeJson, restrictAcl, remoteAdmin: runRemoteAgentAdmin,
   });
@@ -2164,69 +2192,154 @@ async function runRemoteSshAdmin(action, payload = {}) {
       throw new Error("SSH reverse tunnel requires an enabled, matching Windows Agent-only LAN gateway.");
     const destination=new URL(local);
     const existing=reverseTunnel.entries(ROOT).tunnels[key];
-    const same=existing?.localHost===destination.hostname&&
-      existing?.localPort===Number(destination.port);
-    const remotePort=same&&existing.remotePort
-      ?existing.remotePort:service.pickReversePort(key);
-    let spec=reverseTunnel.validateSpec({key,remotePort,
+    const recoveryFile=path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".recovery.json");
+    const pending=readJson(recoveryFile,null);
+    const original=pending?.previous?.key===key?pending.previous:existing;
+    let spec=reverseTunnel.validateSpec({key,remotePort:existing?.remotePort||service.pickReversePort(key),
       localHost:destination.hostname,localPort:Number(destination.port),enabled:true});
-    if(existing && !same && reverseTunnel.state(ROOT,key).active)
-      await reverseTunnel.stopTunnel(ROOT,key);
-    reverseTunnel.writeEntry(ROOT,spec);
-    reverseTunnel.spawnSupervisor(ROOT,key);
     const verify=async()=>{
-    for(let i=0;i<4;i++){
-      await new Promise(resolve=>setTimeout(resolve,1500));
-      try{
-        const current=reverseTunnel.status(ROOT,key);
-        if(!current.active||current.phase!=="running"||!current.sshPid)
-          throw new Error("SSH reverse tunnel supervisor has not confirmed a live SSH process.");
-        service.probeReverseUrl(key,spec.serverUrl);
-        service.verifyReverseLoopback(key,spec.remotePort);
-        return {ok:true,connectionMode:"ssh-reverse",serverUrl:spec.serverUrl,
-          remotePort:spec.remotePort,tunnel:reverseTunnel.status(ROOT,key)};
-      }catch(error){
-        if(String(error?.message||"").includes("SSH_REVERSE_FORWARD_UNSAFE_BINDING")){
-          await reverseTunnel.stopTunnel(ROOT,key,{disable:true});
-          throw error;
-        }
-      }
-    }
-    return null;
-    };
-    const ready=await verify();
-    if(ready)return ready;
-    // A crashed SSH session can leave its remote loopback socket alive.
-    // Only rotate after stopping our supervisor and verifying that the old
-    // remote listener really exists. Never kill the remote socket's owner.
-    if(same&&existing?.enabled){
-      const agents=(await runRemoteAgentAdmin("list",{})).agents||[];
-      const matching=agents.filter(agent=>agent.name===key.replace(/^name:/,"")||agent.id===key);
-      if(matching.length===1&&matching[0].status==="offline"){
-        await reverseTunnel.stopTunnel(ROOT,key);
+      let probes=0;
+      for(let i=0;i<12;i++){
+        await new Promise(resolve=>setTimeout(resolve,1000));
         try{
-          service.verifyReverseLoopback(key,existing.remotePort);
-          const freshPort=service.pickReversePort(key);
-          if(freshPort===existing.remotePort)throw new Error("Old reverse port is not occupied.");
-          spec=reverseTunnel.validateSpec({...spec,remotePort:freshPort});
-          writeJson(path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".recovery.json"),
-            {previous:existing,nextPort:freshPort});
-          reverseTunnel.writeEntry(ROOT,spec);
-          reverseTunnel.spawnSupervisor(ROOT,key);
-          const replacement=await verify();
-          if(!replacement)throw new Error("Replacement reverse tunnel failed verification.");
-          return {...replacement,previousServerUrl:existing.serverUrl,portRecovered:true};
+          const current=reverseTunnel.status(ROOT,key);
+          if(!current.active||current.phase!=="running"||!current.sshPid)continue;
+          if(++probes>2)break;
+          service.verifyReverseLoopback(key,spec.remotePort);
+          service.probeReverseUrl(key,spec.serverUrl);
+          return {ok:true,connectionMode:"ssh-reverse",serverUrl:spec.serverUrl,
+            remotePort:spec.remotePort,tunnel:reverseTunnel.status(ROOT,key),
+            ...(original&&original.remotePort!==spec.remotePort?{previousServerUrl:original.serverUrl,portRecovered:true}:{})};
         }catch(error){
-          await reverseTunnel.stopTunnel(ROOT,key);
-          reverseTunnel.writeEntry(ROOT,existing);
-          fs.rmSync(path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".recovery.json"),{force:true});
-          reverseTunnel.spawnSupervisor(ROOT,key);
-          throw new Error("SSH_REVERSE_FORWARD_UNAVAILABLE: replacement port could not be verified; original configuration restored.");
+          const message=String(error?.message||"");
+          if(!/SSH_REVERSE_NO_LISTENER|远程 Linux 无法连接 Agent 服务入口|DEVSPACE_AGENT_WS_NOT_UPGRADED/.test(message))throw error;
         }
       }
+      return null;
+    };
+    const install=async(next)=>{
+      if(reverseTunnel.state(ROOT,key).active&&
+        JSON.stringify(reverseTunnel.entries(ROOT).tunnels[key])!==JSON.stringify(next))
+        await reverseTunnel.stopTunnel(ROOT,key);
+      spec=reverseTunnel.writeEntry(ROOT,next);
+      reverseTunnel.spawnSupervisor(ROOT,key);
+      return verify();
+    };
+    try{
+      let ready=await install(spec);
+      if(ready)return ready;
+      // Recreate our own session once on the original port. Only rotate if
+      // the remote bind test proves the port cannot be reused; never kill
+      // an unrelated remote listener, even if it happens to use our old port.
+      await reverseTunnel.stopTunnel(ROOT,key);
+      const tried=[spec.remotePort];
+      let reusable=false;
+      try{service.pickReversePort(key,spec.remotePort);reusable=true;}
+      catch(error){if(!String(error?.message||"").includes("SSH_REVERSE_PORT_BUSY"))throw error;}
+      if(reusable){
+        ready=await install(spec);
+        if(ready)return ready;
+        await reverseTunnel.stopTunnel(ROOT,key);
+      }
+      // An online Agent must not have its working endpoint replaced merely
+      // because an SSH probe was transiently slow.
+      const agents=(await runRemoteAgentAdmin("list",{})).agents||[];
+      const matching=agents.filter(a=>a.id===key||a.name===key.replace(/^name:/,""));
+      if(matching.length>1||matching.some(a=>["online","online-recent","revoked"].includes(String(a.status))))
+        throw new Error("Existing Agent remains online; refusing an unverified port rotation.");
+      for(let attempt=0;attempt<2;attempt++){
+        const freshPort=service.pickReversePort(key,0,tried);
+        tried.push(freshPort);
+        const next=reverseTunnel.validateSpec({...spec,remotePort:freshPort});
+        if(original)writeJson(recoveryFile,{previous:original,nextPort:freshPort});
+        ready=await install(next);
+        if(ready)return ready;
+        await reverseTunnel.stopTunnel(ROOT,key);
+      }
+      throw new Error("No verified replacement SSH tunnel.");
+    }catch(error){
+      await reverseTunnel.stopTunnel(ROOT,key);
+      if(String(error?.message||"").includes("SSH_REVERSE_FORWARD_UNSAFE_BINDING")){
+        // A server with GatewayPorts forcing a public bind must not be
+        // restarted automatically on this or any other port.
+        await reverseTunnel.stopTunnel(ROOT,key,{disable:true});
+        throw error;
+      }
+      // An interrupted previous migration may already have updated the Agent.
+      // Preserve its chosen route and journal; the next recovery re-reads the
+      // remote config. For a fresh failed migration, restore the prior entry.
+      const restore=pending?.previous?.key===key?existing:original;
+      if(restore?.enabled){
+        reverseTunnel.writeEntry(ROOT,restore);
+        reverseTunnel.spawnSupervisor(ROOT,key);
+        if(!pending)fs.rmSync(recoveryFile,{force:true});
+        else writeJson(recoveryFile,pending);
+      }else await reverseTunnel.stopTunnel(ROOT,key,{disable:true});
+      const message=String(error?.message||error);
+      if(/SSH_REVERSE_FORWARD_UNSAFE_BINDING|SSH transport failed|SSH execution timed out/.test(message))throw error;
+      throw new Error("SSH_REVERSE_FORWARD_UNAVAILABLE: "+message);
     }
-    if(!existing?.enabled)await reverseTunnel.stopTunnel(ROOT,key,{disable:true});
-    throw new Error("SSH_REVERSE_FORWARD_UNAVAILABLE: SSH remote port forwarding did not establish a loopback-only Agent WebSocket endpoint.");
+  }
+  if(action==="recover"){
+    const key=String(payload.key||"");
+    const agentId=String(payload.agentId||"");
+    const agents=(await runRemoteAgentAdmin("list",{})).agents||[];
+    const agent=agents.find(a=>a.id===agentId);
+    if(!agent||agent.status==="revoked")throw new Error("Cannot recover an unknown or revoked Agent identity.");
+    const connections=readJson(path.join(CONFIG_DIR,"agent-connections.json"),{});
+    const preference=connections[agentId]||agent.metadata||{};
+    const existing=reverseTunnel.entries(ROOT).tunnels[key];
+    payload={...payload,installRoot:payload.installRoot||agent.installRoot||"",
+      writableRoots:payload.writableRoots||agent.writableRoots||agent.allowedRoots||[]};
+    const actual=await service.handle("inspect-network",payload);
+    let mode=payload.connectionMode||actual.connectionMode||preference.connectionMode||"internet";
+    let desired=payload.serverUrl||(mode===actual.connectionMode?actual.serverUrl:
+      mode===preference.connectionMode?preference.serverUrl:"")||"";
+    if(!desired&&mode==="internet")desired=String(readJson(CONFIG_FILE,{}).publicBaseUrl||"");
+    const prepareReverse=async()=>{
+      const gateway=readAgentNetwork(ROOT);
+      // SSH forwarding reaches the approved Agent-only loopback listener.
+      // Reuse an already configured private binding; do not open a new NIC
+      // or restart the Windows controller from an automatic recovery.
+      const host=existing?.localHost;
+      const active=Object.values(os.networkInterfaces()).flat().filter(x=>x?.family==="IPv4"&&!x.internal);
+      const approved=active.find(x=>gateway.bindHosts.includes(x.address))?.address||
+        (gateway.bindHosts.includes("0.0.0.0")?active.find(x=>/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(x.address))?.address:null);
+      const candidate=host&&lanAgentEndpointEnabled(gateway,`http://${host}:${gateway.port}`)?host:approved;
+      if(!gateway.enabled||!candidate)throw new Error("No approved Agent-only LAN gateway for SSH reverse recovery.");
+      const tunnel=await runRemoteSshAdminInner("tunnel-start",{key,localServerUrl:`http://${candidate}:${gateway.port}`});
+      mode="ssh-reverse";desired=tunnel.serverUrl;
+    };
+    if(mode==="ssh-reverse")await prepareReverse();
+    else if(desired){
+      try{await service.handle("probe",{...payload,connectionMode:mode,serverUrl:desired});}
+      catch(error){
+        // Only a controller route failure permits transport fallback. SSH
+        // authentication, host identity and enrolled-state errors fail closed.
+        if(!/远程 Linux 无法连接 Agent 服务入口|DEVSPACE_AGENT_WS_NOT_UPGRADED|SSH_CONTROLLER_UNREACHABLE/.test(String(error?.message||"")))throw error;
+        await prepareReverse();
+      }
+    }
+    const recoveryFile=path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".recovery.json");
+    const pending=mode==="ssh-reverse"?readJson(recoveryFile,null):null;
+    let result;
+    try{
+      result=await service.handle("recover",{...payload,connectionMode:mode,...(desired?{serverUrl:desired}:{})});
+    }catch(error){
+      // The original route was already broken. Keep the verified replacement
+      // and durable journal instead of reverting to a known-broken tunnel.
+      // The remote admin rolls back the config on a failed restart; the next
+      // recovery reads that actual config and can retry the same endpoint.
+      throw error;
+    }
+    if(result?.ok&&desired){
+      const latest=readJson(path.join(CONFIG_DIR,"agent-connections.json"),{});
+      latest[agentId]={connectionMode:mode,serverUrl:desired};
+      writeJson(path.join(CONFIG_DIR,"agent-connections.json"),latest);
+      restrictAcl(path.join(CONFIG_DIR,"agent-connections.json"));
+      if(pending)fs.rmSync(recoveryFile,{force:true});
+    }
+    return result;
   }
   if(action==="switch-network"){
     const mode=payload.connectionMode;
@@ -2246,7 +2359,7 @@ async function runRemoteSshAdmin(action, payload = {}) {
     let result;
     try{result=await service.handle(action,{...payload,serverUrl:desired});}
     catch(error){
-      if(rollback){
+      if(rollback&&!String(error?.message||"").includes("SSH_AGENT_CONFIG_ROLLBACK_FAILED")){
         await reverseTunnel.stopTunnel(ROOT,key);
         reverseTunnel.writeEntry(ROOT,rollback);
         reverseTunnel.spawnSupervisor(ROOT,key);

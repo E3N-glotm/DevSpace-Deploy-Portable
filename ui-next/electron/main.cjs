@@ -223,7 +223,9 @@ function runManager(action, payload, timeoutMs = 90_000) {
             SSH_KEY_INVALID:'SSH 私钥路径无效或文件不存在，请选择有效的 Windows 私钥文件。',
             INSTALL_ROOT_INVALID:'SSH 登录已建立，但远端 Agent 安装目录不存在、不可写或不适合当前账号。请检查安装目录；H200 的 ht_qh_1 账号不能直接使用 /home/ubuntu/workspace。',
             STATE_NOT_FOUND:'已能执行 SSH，但没有找到与此 Agent ID 相符的状态目录。不会覆盖其他 Agent，请核对安装目录。',
-            CONTROLLER_UNREACHABLE:'SSH 登录正常，但远程 Linux 无法反向连接 DevSpace Agent 入口；已阻止新安装或不安全重启。请检查远端到控制端的路由、TCP 7677、防火墙或使用经验证的 SSH 回连隧道。',
+            RECOVERY_IN_PROGRESS:'当前 Agent 已有恢复事务运行，请勿重复启动；后台将继续完成已开始的恢复。',
+            AGENT_CONFIG_ROLLBACK_FAILED:'远端配置回退未能核验；已保留迁移记录和替代隧道。下次恢复将重新核验真实 Agent 配置，不会重新登记。',
+            CONTROLLER_UNREACHABLE:'远端 Agent WebSocket 路由未通过验证。已有 Agent 的恢复操作会尝试已授权 SSH 回连路径；仍无法连接时不会盲目重装。请核对 Agent 网关或 SSH 转发权限。',
             INSTALL_FAILED:'SSH 登录正常，但远端 Agent 安装程序执行失败。请检查安装目录权限、依赖及远端安装日志。',
             REVERSE_FORWARD_UNAVAILABLE:'SSH 登录可能正常，但远端端口转发未建立。请检查 sshd 的 AllowTcpForwarding、GatewayPorts 与远端端口占用；隧道必须仅监听 127.0.0.1。',
             HEARTBEAT_MISSING:'SSH 操作完成，但新 Agent 尚未向控制端报告有效心跳。请检查远端运行日志。',
@@ -571,7 +573,7 @@ function installHandlers() {
     }
     const exec = async () => {
       const response = await runManager(action, payload,
-        action === 'update-stage' ? 4_200_000 : ADMIN_WRITE.has(action) ? 180_000 : 60_000);
+        action === 'update-stage' ? 4_200_000 : ['remote-ssh-recover','remote-ssh-tunnel-start','remote-ssh-switch-network'].includes(action) ? 420_000 : ADMIN_WRITE.has(action) ? 180_000 : 60_000);
       if (action === 'oauth-client-create' || action === 'oauth-client-rotate-secret') {
         // Newly issued secrets are visible only once; copy in Main and never
         // serialize the plaintext into React state or renderer DevTools.
@@ -653,7 +655,7 @@ async function recoverOfflineAgents() {
           key:profile.key,agentId:agent.id,
           installRoot:agent.installRoot||'',
           writableRoots:agent.writableRoots||agent.allowedRoots||[],
-        },75_000);
+        },420_000);
       } catch {
         // Manual SSH management exposes the failed state; automatic recovery
         // must neither silently reinstall nor leak SSH diagnostics to React.

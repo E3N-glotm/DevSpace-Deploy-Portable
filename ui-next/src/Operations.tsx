@@ -215,11 +215,20 @@ export function AgentsPage() {
   async function attemptConnect(){
       const mode=connectionMode;
       const sshUpdated=await saveSsh();
-      const serverUrl=await prepareConnectionEndpoint(mode);
       const roots=full?[]:scopedRoots;
       const changed=Boolean(!selected||name.trim()!==agent?.name||installRoot.trim()!==agent?.installRoot
         ||full!==(agent?.accessMode==='full-access') ||
         (!full&&JSON.stringify([...roots].sort())!==JSON.stringify([...originalRoots].sort())));
+      if(selected&&!changed&&mode==='ssh-reverse'&&existingMode==='ssh-reverse'&&agent?.status!=='revoked'){
+        await window.devspace.admin('remote-ssh-test',{key});
+        await window.devspace.admin('remote-ssh-recover',{
+          key,agentId:selected,installRoot:installRoot.trim(),writableRoots:roots,connectionMode:mode,
+        },true);
+        setFormNotice('SSH 隧道与原 Agent 已验证并恢复连接。');
+        await Promise.all([b.load(),ssh.load(),net.load()]);
+        return;
+      }
+      const serverUrl=await prepareConnectionEndpoint(mode);
       const networkChanged=mode!==existingMode || Boolean(existingUrl&&serverUrl&&existingUrl!==serverUrl);
       if(selected&&!changed&&!networkChanged){
         const remoteStatus=String(agent?.status||'').toLowerCase();
@@ -234,7 +243,7 @@ export function AgentsPage() {
           // existing offline Agent, without allocating a new enrollment.
           await window.devspace.admin('remote-ssh-test',{key});
           await window.devspace.admin('remote-ssh-recover',{
-            key,agentId:selected,installRoot:installRoot.trim(),writableRoots:full?[]:scopedRoots,
+            key,agentId:selected,installRoot:installRoot.trim(),writableRoots:full?[]:scopedRoots,connectionMode:mode,serverUrl,
           },true);
           setFormNotice('新 SSH 凭据已验证，离线 Agent 已恢复连接。');
         }else if(sshUpdated){
@@ -270,12 +279,14 @@ export function AgentsPage() {
   async function attemptRecover(){
       await saveSsh();
       await window.devspace.admin('remote-ssh-test',{key});
-      if(connectionMode==='ssh-reverse')await prepareConnectionEndpoint('ssh-reverse');
+      // The manager reconciles the real remote config, tunnel and identity
+      // in one recovery transaction (also used by background auto-recovery).
       await window.devspace.admin('remote-ssh-recover',{
         key,agentId:selected,installRoot:installRoot.trim(),writableRoots:full?[]:scopedRoots,
+        connectionMode,
       },true);
       setFormNotice('Agent 已重新连接。');
-      await Promise.all([b.load(),ssh.load()]);
+      await Promise.all([b.load(),ssh.load(),net.load()]);
   }
   async function recover(){
     if(!selected||formBusy)return;
