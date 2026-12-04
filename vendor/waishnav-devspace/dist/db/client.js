@@ -9,6 +9,10 @@ export { pruneCanonicalRepairBackups } from "./state-maintenance.js";
 export function databasePath(stateDir) {
     return join(stateDir, "devspace.sqlite");
 }
+let interactiveBusyTimeout;
+export function configureInteractiveDatabase(enabled=true){
+    interactiveBusyTimeout=enabled?100:undefined;
+}
 export function openDatabase(stateDir) {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     chmodSync(stateDir, 0o700);
@@ -24,7 +28,7 @@ export function openDatabase(stateDir) {
     chmodSync(path, 0o600);
     sqlite.pragma("journal_mode = WAL");
     sqlite.pragma("synchronous = NORMAL");
-    sqlite.pragma("busy_timeout = 5000");
+    sqlite.pragma("busy_timeout = "+(interactiveBusyTimeout??5000));
     sqlite.pragma("foreign_keys = ON");
     migrateDatabase(sqlite);
     return {

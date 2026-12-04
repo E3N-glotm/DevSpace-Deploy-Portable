@@ -136,6 +136,11 @@ export class RemoteAgentManager {
         }
         return allowed.has(host);
     }
+    recordSeen(state){
+        if(!state.agentId||Date.now()-(state.lastPersistedSeenAt||0)<5000)return;
+        try{this.store.markSeen(state.agentId);state.lastPersistedSeenAt=Date.now();}
+        catch(error){if(!String(error?.code||"").startsWith("SQLITE_BUSY"))throw error;}
+    }
     acceptSocket(ws, request, lanOnly = false) {
         const state = {
             ws,
@@ -161,7 +166,7 @@ export class RemoteAgentManager {
                         clearTimeout(helloTimer);
                     return;
                 }
-                this.store.markSeen(state.agentId);
+                this.recordSeen(state);
                 if (message.type === "enrollment_confirm") {
                     if (String(message.agentId ?? "") !== state.agentId)
                         throw new Error("Remote agent enrollment confirmation identity mismatch.");
@@ -203,7 +208,7 @@ export class RemoteAgentManager {
         ws.on("pong", () => {
             state.lastSeenAt = Date.now();
             if (state.agentId)
-                this.store.markSeen(state.agentId);
+                this.recordSeen(state);
         });
         ws.on("close", () => this.dropConnection(state));
         ws.on("error", () => this.dropConnection(state));
@@ -286,8 +291,12 @@ export class RemoteAgentManager {
     dropConnection(state) {
         if (state.agentId && this.connections.get(state.agentId) === state) {
             this.connections.delete(state.agentId);
-            this.store.markOffline(state.agentId);
-            this.runtimeState.appendEvent({ kind: "remote.agent.disconnected", subject: state.agentId, payload: { agentId: state.agentId } });
+            const persist=()=>{
+                if(this.connections.has(state.agentId)||this.closed)return;
+                try{this.store.markOffline(state.agentId);}
+                catch(error){if(String(error?.code||"").startsWith("SQLITE_BUSY")){setTimeout(persist,500).unref();return;}return;}
+                try{this.runtimeState.appendEvent({ kind: "remote.agent.disconnected", subject: state.agentId, payload: { agentId: state.agentId } });}catch{}
+            };persist();
         }
         this.rejectPending(state, new Error("Remote agent disconnected."));
     }
@@ -477,6 +486,7 @@ export class RemoteAgentManager {
         return this.rpcWorkspace(workspace, "fs.commitWrite", { transferId }, 120_000);
     }
     async close() {
+        this.closed=true;
         clearInterval(this.heartbeatTimer);
         for(const [server,handler] of this.httpServers)
             server.off?.("upgrade",handler);

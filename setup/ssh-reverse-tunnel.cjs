@@ -40,7 +40,7 @@ function validateSpec(spec) {
     ||!Number.isInteger(remotePort)||remotePort<1024||remotePort>65535)
     throw new Error("Reverse tunnel requires a private Windows Agent gateway and non-privileged ports.");
   const serverUrl=validateAgentUrl(`http://127.0.0.1:${remotePort}`,"ssh-reverse");
-  return {key,remotePort,localHost:spec.localHost,localPort,serverUrl,enabled:spec.enabled!==false};
+  return {key,remotePort,localHost:spec.localHost,localPort,serverUrl,enabled:spec.enabled!==false,...(spec.networkInterface!==undefined?{networkInterface:String(spec.networkInterface)}:{})};
 }
 function statePath(root,key){return path.join(locations(root).run,keyId(key)+".json");}
 function stopPath(root,key){return path.join(locations(root).run,keyId(key)+".stop");}
@@ -89,7 +89,7 @@ function status(root,key) {
   if(!spec)return {configured:false,active:false,phase:"not-configured"};
   return {configured:true,enabled:spec.enabled===true,
     serverUrl:spec.serverUrl,localHost:spec.localHost,
-    localPort:spec.localPort,remotePort:spec.remotePort,...state(root,key)};
+    localPort:spec.localPort,remotePort:spec.remotePort,networkInterface:spec.networkInterface||"",...state(root,key)};
 }
 function writeEntry(root,spec) {
   const normalized=validateSpec(spec);
@@ -186,7 +186,7 @@ async function supervise(root,key,{launch,adminFactory=makeAdmin}={}) {
       lastPhase="starting";record();
       let exited=false;
       try{
-        child=launchSsh();
+        child=await launchSsh();
         child.once("error",()=>{exited=true;});
         child.once("exit",()=>{exited=true;});
       }catch{exited=true;}

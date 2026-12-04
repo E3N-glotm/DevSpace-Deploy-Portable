@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { databasePath } from "./db/client.js";
 
 function nowIso() {
@@ -20,28 +20,16 @@ function check(id, category, status, summary, details = {}, remediation) {
     };
 }
 
-function run(executable, args = []) {
-    const result = spawnSync(executable, args, {
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: 5000,
-    });
-    return {
-        status: result.status,
-        stdout: (result.stdout ?? "").trim(),
-        stderr: (result.stderr ?? "").trim(),
-        error: result.error?.message,
-    };
+function run(executable,args=[]){
+    return new Promise(resolve=>execFile(executable,args,{encoding:"utf8",windowsHide:true,timeout:5000,maxBuffer:1024*1024},(error,stdout,stderr)=>{
+        resolve({status:error?(typeof error.code==="number"?error.code:null):0,stdout:String(stdout||"").trim(),stderr:String(stderr||"").trim(),error:error?.message});
+    }));
 }
-
-function findOnPath(name) {
-    const executable = process.platform === "win32" ? "where.exe" : "which";
-    const result = run(executable, [name]);
-    return result.status === 0
-        ? result.stdout.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
-        : [];
+async function findOnPath(name){
+    const executable=process.platform==="win32"?"where.exe":"which";
+    const result=await run(executable,[name]);
+    return result.status===0?result.stdout.split(/\r?\n/).map(item=>item.trim()).filter(Boolean):[];
 }
-
 function readJson(path) {
     try {
         return JSON.parse(readFileSync(path, "utf8"));
@@ -110,9 +98,9 @@ export async function runDoctor(config, processSessions) {
         checks["state.database"] = check("state.database", "state", "fail", "state database is missing", { path: stateDatabase }, "Start DevSpace once with a writable state directory.");
     }
     else {
-        const sqliteExecutable = findOnPath("sqlite3.exe")[0] ?? findOnPath("sqlite3")[0];
+        const sqliteExecutable = (await findOnPath("sqlite3.exe"))[0] ?? (await findOnPath("sqlite3"))[0];
         if (sqliteExecutable) {
-            const integrity = run(sqliteExecutable, [stateDatabase, "pragma integrity_check;"]);
+            const integrity = await run(sqliteExecutable, [stateDatabase, "pragma integrity_check;"]);
             checks["state.database"] = check("state.database", "state", integrity.status === 0 && integrity.stdout === "ok" ? "ok" : "warning", integrity.stdout === "ok" ? "SQLite integrity check passed" : "SQLite integrity could not be confirmed", {
                 path: stateDatabase,
                 result: integrity.stdout || integrity.stderr || integrity.error || "unknown",
@@ -123,10 +111,10 @@ export async function runDoctor(config, processSessions) {
         }
     }
 
-    const nodePaths = findOnPath("node.exe");
-    const npmPaths = findOnPath("npm.cmd");
-    const gitPaths = findOnPath("git.exe");
-    const sshPaths = findOnPath("ssh.exe");
+    const nodePaths = await findOnPath("node.exe");
+    const npmPaths = await findOnPath("npm.cmd");
+    const gitPaths = await findOnPath("git.exe");
+    const sshPaths = await findOnPath("ssh.exe");
     const expectedNode = resolve(root, "runtime", "node", "node.exe").toLowerCase();
     const selectedNode = nodePaths[0]?.toLowerCase();
     const pathOk = selectedNode === expectedNode;

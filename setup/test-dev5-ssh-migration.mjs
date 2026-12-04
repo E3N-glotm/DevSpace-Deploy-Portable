@@ -20,6 +20,7 @@ fs.writeFileSync(path.join(root,"data","remote-agent-ssh-profiles.json"),JSON.st
 let actual=previous, backup=previous, stops=0,restarts=0,changes=0,rollbacks=0,failHeartbeat=false,failedProbe=false;
 const saved=cp.spawnSync;
 const service=remoteSshAdminFactory({
+    resolveRoute:async()=>({address:"192.168.1.10",bindAddress:"192.168.1.10",mode:"auto",interfaceId:"fixture"}),
   root,readJson:(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d,
   writeJson:(p,v)=>fs.writeFileSync(p,JSON.stringify(v)),restrictAcl:()=>{},
   remoteAdmin:async(action)=>{

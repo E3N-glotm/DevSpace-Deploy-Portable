@@ -103,6 +103,7 @@ export function AgentsPage() {
   const [installRoot,setInstallRoot]=useState('');
   const [full,setFull]=useState(false);
   const [connectionMode,setConnectionMode]=useState<'internet'|'lan'|'ssh-reverse'>('internet');
+  const [networkInterface,setNetworkInterface]=useState('');
   const [reverseState,setReverseState]=useState('');
   const [connectionDiagnosis,setConnectionDiagnosis]=useState('');
   const [sshHost,setSshHost]=useState('');
@@ -142,6 +143,7 @@ export function AgentsPage() {
     setConnectionMode(pref.connectionMode==='lan'||pref.connectionMode==='ssh-reverse'
       ?pref.connectionMode:'internet');
     setReverseState('');setConnectionDiagnosis('');
+    setNetworkInterface(String(saved?.networkInterface||''));
     setSshHost(String(saved?.host||''));setSshPort(String(saved?.port||22));
     setSshUser(String(saved?.userName||'ubuntu'));
     setCredential(String(saved?.privateKeyPath||''));
@@ -154,6 +156,7 @@ export function AgentsPage() {
     await window.devspace.admin('remote-ssh-save',{
       key,host:sshHost.trim(),port:Number(sshPort),userName:sshUser.trim(),
       autoRecover:activeProfile?.autoRecover!==false,
+      networkInterface,
       ...(isKeyPath?{privateKeyPath:secret}:password?{password,privateKeyPath:''}
         :activeProfile?.privateKeyPath?{privateKeyPath:''}:{}),
     });
@@ -176,9 +179,11 @@ export function AgentsPage() {
   }
   async function prepareConnectionEndpoint(mode:'internet'|'lan'|'ssh-reverse'){
     if(mode==='internet')return String(net.data?.internetDefaultUrl||'');
-    const network=await window.devspace.admin('agent-network-prepare',{
-      host:sshHost.trim(),port:Number(sshPort),
-    },true);
+    const network=mode==='ssh-reverse'&&net.data?.settings?.enabled===true
+      ?{serverUrl:'http://127.0.0.1:'+String(net.data.settings.port||7677),restartRequired:false}
+      :await window.devspace.admin('agent-network-prepare',{
+        host:sshHost.trim(),port:Number(sshPort),networkInterface,
+      },true);
     if(network.restartRequired)await window.devspace.runAction('restart-local');
     const localServerUrl=String(network.serverUrl||'');
     if(mode==='lan')return localServerUrl;
@@ -196,7 +201,7 @@ export function AgentsPage() {
       await saveSsh();
       await window.devspace.admin('remote-ssh-test',{key});
       const suggestion=await window.devspace.admin('agent-network-suggest',{
-        host:sshHost.trim(),port:Number(sshPort),
+        host:sshHost.trim(),port:Number(sshPort),networkInterface,
       });
       const probe=await window.devspace.admin('remote-ssh-connectivity',{
         key,lanUrl:suggestion.serverUrl,
@@ -410,6 +415,12 @@ export function AgentsPage() {
           <option value="lan">局域网直连</option>
           <option value="ssh-reverse">SSH 反向隧道</option>
         </select></Field>
+        <Field label="本地网卡"><select className="op-select" value={networkInterface} onChange={event=>{setNetworkInterface(event.target.value);setConnectionDiagnosis('');}}>
+          <option value="">自动（系统路由失败后探测其他网卡）</option>
+          {networkInterface&&(!Array.isArray(net.data?.interfaces)||!net.data.interfaces.some((n:Item)=>String(n.id)===networkInterface))&&<option value={networkInterface}>{networkInterface}（已保存）</option>}
+          {Array.isArray(net.data?.interfaces)&&net.data.interfaces.map((n:Item)=><option key={String(n.id)} value={String(n.id)}>{String(n.name)} - {Array.isArray(n.addresses)?n.addresses.join(' / '):''}</option>)}
+        </select></Field>
+        <p className="op-path-help">每台服务器单独保存网卡；SSH 与反向隧道使用选中网卡，不修改 Windows 全局路由。</p>
         <ActionRow><Button onClick={detectConnection} disabled={!sshHost.trim()||!validPort||!sshUser.trim()||formBusy}>
           检测并推荐连接方式
         </Button></ActionRow>
@@ -419,7 +430,7 @@ export function AgentsPage() {
           {Array.isArray(net.data?.settings?.bindHosts)&&net.data.settings.bindHosts.length
             ?net.data.settings.bindHosts.join('、')
             :String(net.data?.settings?.bindHost||'尚未配置')}。
-          新服务器将按 Windows 实际路由自动选择和追加网卡 IP，保留现有地址；新增监听地址需要重启本地 MCP 才能生效。
+          新服务器将按 Windows 实际路由自动选择和追加网卡 IP，保留现有地址；监听地址热更新，无需重启本地 MCP。
         </p>}
         {connectionMode==='ssh-reverse'&&<p className="op-path-help">
           Windows 将使用已保存的 SSH 凭据建立并自动恢复反向隧道；远端 Agent 仅连接 Linux 本机

@@ -84,7 +84,7 @@ const TASK_TUNNEL = "DevSpace Portable Tunnel";
 const LEGACY_TASK_NGROK = "DevSpace Portable ngrok Tunnel";
 const LOCAL_RESTART_TASK_PREFIX = "DevSpace Portable Local Restart ";
 const PORTABLE_VERSION = "1.1.70";
-const PORTABLE_DEV_ITERATION = "dev7";
+const PORTABLE_DEV_ITERATION = "dev8";
 const PORTABLE_DISPLAY_VERSION = PORTABLE_DEV_ITERATION
   ? `${PORTABLE_VERSION} ${PORTABLE_DEV_ITERATION}`
   : PORTABLE_VERSION;
@@ -2198,7 +2198,7 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     const routes=await Promise.all(eligibleProfiles.slice(0,32).sort((a,b)=>a.key.localeCompare(b.key)).map(async p=>{
       let address="";
       try{address=await resolveRecoveryLanAddress(p.host,p.port,interfaces);}catch{}
-      return [p.key,address];
+      return [p.key,address,p.networkInterface||""];
     }));
     const network=JSON.stringify({interfaces:Object.entries(interfaces).sort(([a],[b])=>a.localeCompare(b))
       .map(([name,entries])=>[name,entries.filter(x=>x.family==="IPv4").map(x=>x.address+"/"+(x.netmask||"")).sort()]),
@@ -2233,6 +2233,8 @@ async function runRemoteSshAdminInner(action, payload = {}) {
     if(!config.enabled||(!loopback&&!lanAgentEndpointEnabled(config,local)))
       throw new Error("SSH reverse tunnel requires an enabled, matching Windows Agent-only LAN gateway.");
     const destination=new URL(local);
+    await service.prepareRoute?.(key);
+    const profile=(await service.handle("list",{}))?.profiles?.find(p=>p.key===key);
     const existing=reverseTunnel.entries(ROOT).tunnels[key];
     const recoveryFile=path.join(RUN_DIR,"ssh-reverse",reverseTunnel.keyId(key)+".recovery.json");
     const pending=readJson(recoveryFile,null);
@@ -2241,7 +2243,7 @@ async function runRemoteSshAdminInner(action, payload = {}) {
       // The actual SSH target has always been loopback. Avoid restarting an
       // existing tunnel solely because its informational private IP changed.
       localHost:existing?.localPort===Number(destination.port)?existing.localHost:destination.hostname,
-      localPort:Number(destination.port),enabled:true});
+      localPort:Number(destination.port),enabled:true,...(profile?.networkInterface!==undefined?{networkInterface:profile.networkInterface}:{})});
     const verify=async()=>{
       let probes=0;
       for(let i=0;i<12;i++){
@@ -2361,14 +2363,15 @@ async function runRemoteSshAdminInner(action, payload = {}) {
       // Never send an Agent back to a stale address now owned by another PC.
       let currentLan="";
       if(desired&&mode==="lan")try{currentLan=validateAgentUrl(desired,"lan");}catch{}
-      if(currentLan&&active.has(new URL(currentLan).hostname)&&lanAgentEndpointEnabled(gateway,currentLan)){
+      const route=service.prepareRoute?await service.prepareRoute(key):null;
+      if(currentLan&&(!route||new URL(currentLan).hostname===route.address)&&active.has(new URL(currentLan).hostname)&&lanAgentEndpointEnabled(gateway,currentLan)){
         try{await probe(currentLan,"lan");desired=currentLan;return true;}catch(error){if(!recoverable(error))throw error;}
       }
       const profiles=(await service.handle("list",{})).profiles||[];
       const profile=profiles.find(p=>p.key===key);
       if(!profile||profile.autoRecover!==true)return false;
       let address;
-      try{address=await resolveRecoveryLanAddress(profile.host,profile.port,interfaces);}
+      try{address=service.prepareRoute?(await service.prepareRoute(key)).address:await resolveRecoveryLanAddress(profile.host,profile.port,interfaces);}
       catch{return false;}
       const latestGateway=readAgentNetwork(ROOT);
       if(!latestGateway.enabled||latestGateway.port!==gateway.port)return false;
@@ -2491,7 +2494,7 @@ function agentNetworkGet(){
   const addresses=Object.values(os.networkInterfaces()).flat().filter(x=>
     x&&x.family==="IPv4"&&!x.internal&&/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(x.address))
     .map(x=>x.address);
-  return {settings,addresses:[...new Set(addresses)],
+  return {settings,addresses:[...new Set(addresses)],interfaces:require("./ssh-network-route.cjs").adapters(),
     internetDefaultUrl:String(readJson(CONFIG_FILE,{}).publicBaseUrl||""),
     connections:readJson(path.join(CONFIG_DIR,"agent-connections.json"),{})};
 }
@@ -2520,7 +2523,9 @@ async function agentNetworkPrepare(payload){
   const portNumber=Number(payload.port||22);
   if(!Number.isInteger(portNumber)||portNumber<1||portNumber>65535)
     throw new Error("SSH 端口无效。");
-  const address=await resolveLanControllerAddress(sshHost,portNumber,os.networkInterfaces(),preferred);
+  const address=payload.networkInterface!==undefined
+    ?(await require("./ssh-network-route.cjs").selectSshRoute({host:sshHost,port:portNumber,networkInterface:payload.networkInterface})).address
+    :await resolveLanControllerAddress(sshHost,portNumber,os.networkInterfaces(),preferred);
   const port=previous.port;
   const serverUrl=validateAgentUrl(`http://${address}:${port}`,"lan");
   const {settings:requested,changed:bindingChanged}=previous.enabled
@@ -2558,7 +2563,9 @@ async function agentNetworkSuggest(payload){
     throw new Error("Invalid SSH destination for Agent network suggestion.");
   const previous=readAgentNetwork(ROOT);
   const preferred=previous.bindHost==="0.0.0.0"?"":previous.bindHost;
-  const address=await resolveLanControllerAddress(host,port,os.networkInterfaces(),preferred);
+  const address=payload.networkInterface!==undefined
+    ?(await require("./ssh-network-route.cjs").selectSshRoute({host,port,networkInterface:payload.networkInterface})).address
+    :await resolveLanControllerAddress(host,port,os.networkInterfaces(),preferred);
   return {ok:true,serverUrl:validateAgentUrl(`http://${address}:${previous.port}`,"lan"),
     listenerConfigured:lanAgentEndpointEnabled(previous,`http://${address}:${previous.port}`)};
 }
@@ -4444,7 +4451,10 @@ async function statusText() {
       "\nRecent edge incidents: "+Number(reliability?.incidents||0)+
       "\nCloudflare DNS degraded: "+(reliability?.dnsDegraded===true?"yes":"no")+
       "\nMCP premature response closes: "+Number(tunnelNetwork?.mcpStreamHealth?.premature||0)+
-      "\nMCP replay/retry requests: "+Number(tunnelNetwork?.mcpStreamHealth?.replayed||0);
+      "\nMCP replay/retry requests: "+Number(tunnelNetwork?.mcpStreamHealth?.replayed||0)+
+      "\nMCP heartbeat stale: "+(tunnelNetwork?.mcpLoadHealth?.stale===true?"yes":"no")+
+      "\nMCP event loop max lag (ms): "+String(tunnelNetwork?.mcpLoadHealth?.eventLoopLagMs??"unavailable")+
+      "\nMCP queued requests: "+String(tunnelNetwork?.mcpLoadHealth?.queued??"unavailable");
   }
   if (tunnelNetwork) {
     tunnelDetails +=

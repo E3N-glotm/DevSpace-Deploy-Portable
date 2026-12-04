@@ -17,6 +17,7 @@ const writeJson=(p,v)=>writeFileSync(p,JSON.stringify(v));
 try {
   mkdirSync(join(scratch,"data"),{recursive:true});
   const factory=remoteSshAdminFactory({
+    resolveRoute:async()=>({address:"192.168.1.10",bindAddress:"192.168.1.10",mode:"auto",interfaceId:"fixture"}),
     root:scratch,readJson,writeJson,restrictAcl:()=>{},
     remoteAdmin:()=>{throw new Error("Remote server was not meant to be contacted.");},
   });
@@ -77,6 +78,7 @@ try {
   const scripts=[];
   const state="/home/ubuntu/workspace/.devspace-agent/verified-id";
   const mockRemote=remoteSshAdminFactory({
+    resolveRoute:async()=>({address:"192.168.1.10",bindAddress:"192.168.1.10",mode:"auto",interfaceId:"fixture"}),
     root:scratch,readJson,writeJson,restrictAcl:()=>{},
     remoteAdmin:async(action)=>{
       if(action==="create-enrollment"){

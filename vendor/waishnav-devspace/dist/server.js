@@ -11,6 +11,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAgentRuntime } from "./agent-runtime.js";
 import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { ToolResultJournal,ReplayPool,toolDeliveryScope,deliveryOwner,compactToolResult,wireBytes,WIRE_BYTES } from "./transport-reliability.js";
+import { LoadGovernor,DbReadiness,writeHealth } from "./load-governor.js";
+import { configureInteractiveDatabase,databasePath } from "./db/client.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -2229,7 +2231,7 @@ function registerCodexProcessTools(server, config, workspaces, processSessions, 
     },async input=>{
         const workspace=workspaces.getWorkspace(input.workspaceId);
         if(isRemoteWorkspace(workspace))throw Error("Random-access log paging is not supported by this Linux Agent version; use process_attach to drain its retained cursor.");
-        const page=processSessions.readOutput(input);
+        const page=await processSessions.readOutput(input);
         return {content:[textBlock("Process log offset="+page.offset+" nextOffset="+page.nextOffset+" totalBytes="+page.totalBytes+"\n"+page.data)],
             structuredContent:{result:page.data,page:{...page,data:undefined}}};
     });
@@ -4532,6 +4534,8 @@ function createMcpServer(config, workspaces, reviewCheckpoints, processSessions,
     return server;
 }
 export function createServer(config = loadConfig(), options = {}) {
+    configureInteractiveDatabase();
+    const governor=new LoadGovernor();
     const incomingArtifactAdapters = options.incomingArtifactAdapters
         ?? [createOpenAIIncomingArtifactAdapter()];
     const allowedHosts = config.allowedHosts.includes("*")
@@ -4552,20 +4556,18 @@ export function createServer(config = loadConfig(), options = {}) {
     app.use((req,res,next)=>req.path==="/mcp"?next():defaultJson(req,res,next));
     const resultJournal=new ToolResultJournal(config.stateDir);
     const replayPool=new ReplayPool();
+    const dbReady=new DbReadiness(databasePath(config.stateDir));
     const streamHealth={startedAt:new Date().toISOString(),requests:0,finished:0,premature:0,
         oversized:0,replayed:0,unknownSession:0,errors:0,active:0,lastPrematureAt:null};
     const healthDir=process.env.DEVSPACE_PORTABLE_RUN_DIR||resolve(config.stateDir,"..","run");
     const healthFile=resolve(healthDir,"mcp-stream-health.json");
-    const flushStreamHealth=()=>{
-        try{
-            mkdirSync(healthDir,{recursive:true});
-            const temp=healthFile+".tmp-"+process.pid;
-            writeFileSync(temp,JSON.stringify({...streamHealth,updatedAt:new Date().toISOString(),sessions:transports.size}));
-            // Avoid a transient absent-file window on the supervisor.
-            createRequire(import.meta.url)("node:fs").renameSync(temp,healthFile);
-        }catch{}
+    let healthWriting=false;
+    const flushStreamHealth=async()=>{
+        if(healthWriting)return;healthWriting=true;
+        try{await writeHealth(healthFile,{...streamHealth,updatedAt:new Date().toISOString(),sessions:transports.size,
+            load:governor.snapshot(),databaseReadiness:dbReady.snapshot()});}catch{}finally{healthWriting=false;}
     };
-    const healthTimer=setInterval(flushStreamHealth,15000);healthTimer.unref();
+    const healthTimer=setInterval(()=>void flushStreamHealth(),5000);healthTimer.unref();
     const transports = new McpSessionRegistry({
         maxSessions: MCP_SESSION_MAX_ACTIVE,
         hardMaxSessions: MCP_SESSION_HARD_MAX_ACTIVE,
@@ -5033,6 +5035,19 @@ export function createServer(config = loadConfig(), options = {}) {
                 }
             }
             else if (initializeRequest) {
+                // Session construction registers a large tool catalog and writes
+                // capability state. Gate bursts independently of ordinary calls.
+                let releaseInit;
+                try{
+                    releaseInit=await governor.acquire("initialize");
+                    await dbReady.ready();
+                }catch(error){
+                    releaseInit?.();
+                    sendJsonRpcError(res,503,-32000,String(error?.message||"MCP_OVERLOADED_BEFORE_EXECUTION"));
+                    return;
+                }
+                if(res.destroyed){releaseInit?.();return;}
+                res.once("close",releaseInit);
                 transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: () => randomUUID(),
                     eventStore:replayPool.session(),retryInterval:1500,
@@ -5114,6 +5129,7 @@ export function createServer(config = loadConfig(), options = {}) {
                 return;
             }
             let releaseHostMutation;
+            let releaseAdmission;
             try {
                 // Enforce at the MCP transport boundary, rather than only in
                 // selected first-party tools. This also covers plugin and
@@ -5123,12 +5139,11 @@ export function createServer(config = loadConfig(), options = {}) {
                     let mandatory=false;
                     try{mandatory=modelWorkflowGates.get(transport)?.policy().enabled===true;}
                     catch{mandatory=true;}
-                    if(mandatory){
-                        res.status(400).json({jsonrpc:"2.0",id:null,
-                            error:{code:-32600,message:
-                                "Batch tools/call requests are disabled in mandatory model workflow. Send one tool call at a time."}});
-                        return;
-                    }
+                    res.status(400).json({jsonrpc:"2.0",id:null,
+                        error:{code:-32600,message:mandatory
+                            ?"Batch tools/call requests are disabled in mandatory model workflow. Send one tool call at a time."
+                            :"Batch tools/call requests are disabled for bounded admission and durable receipts. Send individual concurrent requests."}});
+                    return;
                 }
                 const call=req.method==="POST"&&req.body?.method==="tools/call"
                     ?req.body.params:null;
@@ -5141,6 +5156,19 @@ export function createServer(config = loadConfig(), options = {}) {
                         (sessionId?"mcp-session:"+sessionId:undefined))
                     :undefined;
                 if(call){
+                    // Do not admit a new effect while the database is externally
+                    // write-locked. The worker wait leaves HTTP and heartbeats live.
+                    const admissionAbort=new AbortController();
+                    const onClose=()=>{if(!res.writableFinished)admissionAbort.abort();};
+                    res.once("close",onClose);
+                    try{
+                        releaseAdmission=await governor.acquire(String(call.name||""),admissionAbort.signal);
+                        await dbReady.ready();
+                        if(admissionAbort.signal.aborted)throw Error("MCP_REQUEST_CANCELLED_BEFORE_EXECUTION");
+                    }catch(error){
+                        if(!res.destroyed)sendJsonRpcError(res,503,-32000,String(error?.message||"MCP_OVERLOADED_BEFORE_EXECUTION")+"; tool was not started.");
+                        return;
+                    }finally{res.off("close",onClose);}
                     const gate=modelWorkflowGates.get(transport);
                     const decision=gate?.authorize(
                         String(call.name||""),call.arguments||{},scope);
@@ -5214,6 +5242,7 @@ export function createServer(config = loadConfig(), options = {}) {
             }
             finally {
                 releaseHostMutation?.();
+                releaseAdmission?.();
                 sessionLease?.release();
             }
             if (initializeRequest && initializedServer) {
@@ -5289,7 +5318,9 @@ export function createServer(config = loadConfig(), options = {}) {
             closePromise ??= (async () => {
                 clearInterval(sessionCleanupTimer);
                 clearInterval(healthTimer);
-                flushStreamHealth();
+                await flushStreamHealth();
+                governor.close();
+                await dbReady.close();
                 clearInterval(continuationProcessGuardTimer);
                 continuationSupervisor.stop();
                 await agentRuntime.close();
@@ -5308,7 +5339,7 @@ export function createServer(config = loadConfig(), options = {}) {
                 const results = await transports.closeAll();
                 logSessionCloseResults("server_shutdown", results);
                 fileWatches.close();
-                processSessions.shutdown({ preservePersistent: true });
+                await processSessions.shutdown({ preservePersistent: true });
                 await remoteAgents.close();
                 oauthProvider.close();
                 workspaceStore.close?.();

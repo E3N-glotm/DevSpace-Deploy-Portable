@@ -556,6 +556,12 @@ function childEnvironment(network) {
 }
 
 function writeNetworkState(network, extra = {}) {
+  const mcpHealth=readJson(path.join(runDir,"mcp-stream-health.json"),null);
+  const heartbeatAgeMs=mcpHealth?.updatedAt?Math.max(0,Date.now()-Date.parse(mcpHealth.updatedAt)):null;
+  const mcpLoadHealth={heartbeatAgeMs,stale:heartbeatAgeMs!==null&&heartbeatAgeMs>20000,
+    eventLoopLagMs:mcpHealth?.load?.lagMaxMs??null,queued:mcpHealth?.load?.queued??null,
+    databaseWaiting:mcpHealth?.databaseReadiness?.waiting===true};
+
   writeJson(networkStateFile, {
     formatVersion: 4,
     provider: requestedProvider,
@@ -566,7 +572,7 @@ function writeNetworkState(network, extra = {}) {
     lastReconnectAt: lastReconnectAt || null,
     ...network,
     ...(requestedProvider==="cloudflare"?{cloudflareReliability:reliability.snapshot()}:{}),
-    mcpStreamHealth:readJson(path.join(runDir,"mcp-stream-health.json"),null),
+    mcpStreamHealth:mcpHealth,mcpLoadHealth,
     ...extra,
     updatedAt: new Date().toISOString(),
   });

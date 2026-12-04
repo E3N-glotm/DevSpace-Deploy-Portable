@@ -7,6 +7,8 @@ const patterns = [
   ["AGENT_CONFIG_ROLLBACK_FAILED", /SSH_AGENT_CONFIG_ROLLBACK_FAILED/],
   ["HOST_KEY_CHANGED", /REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|POSSIBLE DNS SPOOFING|Offending .*known_hosts/i],
   ["AUTH_FAILED", /Permission denied \(|Permission denied, please try again|Too many authentication failures|Authentication failed/i],
+  ["SSH_NETWORK_INTERFACE_UNAVAILABLE", /SSH_NETWORK_INTERFACE_UNAVAILABLE/],
+  ["SSH_NETWORK_ROUTE_UNREACHABLE", /SSH_NETWORK_ROUTE_UNREACHABLE/],
   ["SSH_TIMEOUT", /Connection timed out|Operation timed out|SSH execution timed out|ConnectionAttempts/i],
   ["SSH_REFUSED", /Connection refused|Network is unreachable|No route to host|Could not resolve hostname/i],
   ["PASSWORD_HELPER", /SSH password helper is missing|could not access encrypted SSH credentials/i],

@@ -6,6 +6,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const cp = require("node:child_process");
 const {validateAgentUrl} = require("./agent-network.cjs");
+const {selectSshRoute,normalizePreference,adapters}=require("./ssh-network-route.cjs");
 
 // The desktop manager reads SQLite in a separate process, not the live
 // RemoteAgentManager's in-memory socket set. Consequently an actually
@@ -18,7 +19,7 @@ function freshOnlineAgent(agent,startedAfter) {
     && Date.parse(agent.lastSeenAt||"")>=startedAfter);
 }
 
-function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAdmin}) {
+function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAdmin, resolveRoute=selectSshRoute}) {
   const profilesPath = path.join(root, "data", "remote-agent-ssh-profiles.json");
   const powerShell = path.join(process.env.SystemRoot || "C:\\Windows", "System32",
     "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -36,6 +37,7 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     autoRecover:Boolean(pick(p,"AutoRecover","autoRecover",true)),
     hasPassword:Boolean(pick(p,"ProtectedPassword","protectedPassword")),
     privateKeyPath:String(pick(p,"PrivateKeyPath","privateKeyPath")),
+    networkInterface:String(pick(p,"NetworkInterface","networkInterface")),
   });
   function store() {
     const raw=readJson(profilesPath,{Profiles:[]});
@@ -78,6 +80,16 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     if(!profile)throw new Error("Saved SSH profile not found.");
     return profile;
   }
+  const routeCache=new Map();
+  async function prepareRoute(key){
+    const profile=find(key),p=publicProfile(profile);
+    const cacheKey=JSON.stringify([p.host,p.port,p.networkInterface]);
+    const cached=routeCache.get(p.key);
+    if(cached&&cached.key===cacheKey&&Date.now()-cached.at<30000)return cached.route;
+    const route=await resolveRoute(p);
+    routeCache.set(p.key,{key:cacheKey,at:Date.now(),route});
+    return route;
+  }
   function execute(profile, script, timeout=30000) {
     const {executable,args:baseArgs,env}=sshConnection(profile);
     const args=[...baseArgs,"bash","-s"];
@@ -96,7 +108,10 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       throw new Error("SSH 私钥文件不存在或不是有效文件。");
     if(password&&!fs.existsSync(askpass))throw new Error("DevSpace SSH password helper is missing.");
     const host=p.host.includes(":")&&!p.host.startsWith("[")?"["+p.host+"]":p.host;
-    const args=["-o","ConnectTimeout=10","-o","ConnectionAttempts=2",
+    const route=routeCache.get(p.key)?.route;
+    const bindAddress=route?.bindAddress;
+    if(p.networkInterface&&!bindAddress)throw new Error("SSH_NETWORK_INTERFACE_UNAVAILABLE: Explicit adapter has no verified route.");
+    const args=[...(bindAddress?["-4","-b",bindAddress]:[]),"-o","ConnectTimeout=10","-o","ConnectionAttempts=2",
       "-o","UserKnownHostsFile="+hostTrust.ensure(),
       "-o","StrictHostKeyChecking=accept-new","-o","LogLevel=ERROR",
       "-o","BatchMode="+(password?"no":"yes"),
@@ -108,11 +123,12 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       env.DISPLAY="devspace";env.DEVSPACE_SSH_PASSWORD=password;}
     return {executable:ssh,args,env};
   }
-  function launchReverseSsh(key,{remotePort,localHost,localPort}) {
+  async function launchReverseSsh(key,{remotePort,localHost,localPort}) {
     const {privateIpv4}=require("./agent-network.cjs");
     if((localHost!=="127.0.0.1"&&!privateIpv4(localHost))||!Number.isInteger(localPort)||localPort<1024||localPort>65535
       ||!Number.isInteger(remotePort)||remotePort<1024||remotePort>65535)
       throw new Error("Invalid restricted SSH reverse tunnel forwarding configuration.");
+    await prepareRoute(key);
     const {executable,args,env}=sshConnection(find(key));
     // The approved LAN gateway also exposes Agent-only loopback. Target it
     // instead of a NIC address that can disappear after standby or reboot.
@@ -461,6 +477,11 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       let target=s.Profiles.find(v=>String(pick(v,"Key","key")).toLowerCase()===key.toLowerCase());
       if(!target){target={Key:key};s.Profiles.push(target);}
       Object.assign(target,{Key:key,Host:p.host,Port:p.port,UserName:p.userName,AutoRecover:payload.autoRecover!==false});
+      if(payload.networkInterface!==undefined){
+        const selection=normalizePreference(payload.networkInterface);
+        if(selection&&!adapters().some(x=>x.id===selection))throw Error("SSH_NETWORK_INTERFACE_UNAVAILABLE: Selected adapter is not currently available.");
+        target.NetworkInterface=selection;
+      }
       if(typeof payload.privateKeyPath==="string"){
         const identity=payload.privateKeyPath.trim();
         if(identity&&(!path.isAbsolute(identity)||!fs.existsSync(identity)||!fs.statSync(identity).isFile()))
@@ -483,6 +504,7 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
       persist(s);return {ok:true,deleted:s.Profiles.length!==count};
     }
     const profile=find(payload.key);
+    if(action!=="hostkey-inspect"&&action!=="hostkey-approve")await prepareRoute(payload.key);
     if(action==="connectivity"){
       const lan=payload.lanUrl?validateAgentUrl(payload.lanUrl,"lan"):"";
       const internet=payload.internetUrl?validateAgentUrl(payload.internetUrl,"internet"):"";
@@ -503,7 +525,7 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     if(action==="test"){
       const result=execute(profile,"set -e\nprintf 'DEVSPACE_SSH_OK\\n'\nuname -s 2>/dev/null || true\nhostname 2>/dev/null || true",25000);
       if(result.exitCode!==0||!result.output.includes("DEVSPACE_SSH_OK"))throw new Error("SSH test failed: "+result.error);
-      return {ok:true,host:publicProfile(profile).host,output:result.output.slice(0,1500)};
+      return {ok:true,host:publicProfile(profile).host,route:routeCache.get(publicProfile(profile).key)?.route,output:result.output.slice(0,1500)};
     }
     if(action==="inspect-agent-147"||action==="upgrade-agent-147"){
       // Explicit maintenance on an already enrolled identity. Never create
@@ -739,7 +761,7 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     }
     throw new Error("Unknown SSH admin action.");
   }
-  return {handle,offlineInstall,publicProfile,launchReverseSsh,pickReversePort,
+  return {handle,offlineInstall,publicProfile,prepareRoute,launchReverseSsh,pickReversePort,
     verifyReverseLoopback,reverseSshArgs,
     probeReverseUrl:(key,url)=>probeAgentEndpoint(find(key),"",validateAgentUrl(url,"ssh-reverse"))};
 }

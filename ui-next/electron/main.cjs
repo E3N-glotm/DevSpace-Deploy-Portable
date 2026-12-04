@@ -214,6 +214,8 @@ function runManager(action, payload, timeoutMs = 90_000) {
           const hints={
             HOST_KEY_CHANGED:'远程 SSH 主机指纹与原记录不同。请核验新指纹并明确确认信任后重试；仅修改密码无法绕过主机身份校验。',
             AUTH_FAILED:'SSH 登录认证失败。请核对新密码、用户名或私钥；保存 SSH 凭据不等于验证成功。',
+            SSH_NETWORK_INTERFACE_UNAVAILABLE:"所选本地网卡当前不可用，请选择在线网卡或自动。",
+            SSH_NETWORK_ROUTE_UNREACHABLE:"当前网卡无法连接 SSH 端口，请检查路由或选择其他网卡。",
             SSH_TIMEOUT:'SSH 连接超时。请检查服务器地址、端口、VPN 与网络。',
             SSH_REFUSED:'SSH 连接被拒绝或无法访问。请检查远端 SSH 服务、端口映射与防火墙。',
             PASSWORD_HELPER:'SSH 密码辅助程序或 Windows 加密凭据不可用。',

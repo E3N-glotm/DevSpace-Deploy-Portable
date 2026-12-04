@@ -219,7 +219,7 @@ export class ProcessSessionManager {
         this.sessions.set(session.id, session);
         this.handles.set(session.processHandle, session);
         try {
-            session.outputLog=this.outputStore.open(session.workspaceId,session.processHandle);
+            session.outputLog=await this.outputStore.open(session.workspaceId,session.processHandle);
             if (input.tty)
                 await this.startPty(session, input);
             else
@@ -251,7 +251,7 @@ export class ProcessSessionManager {
             });
         }
         catch (error) {
-            this.outputStore.finish(session.outputLog,false);
+            await this.outputStore.finish(session.outputLog,false);
             this.sessions.delete(session.id);
             this.handles.delete(session.processHandle);
             throw error;
@@ -377,12 +377,12 @@ export class ProcessSessionManager {
     }
     shutdown(options = {}) {
         this.shuttingDown=true;
+        const flushes=[];
         for (const session of this.sessions.values()) {
             if (session.cleanupTimer)
                 clearTimeout(session.cleanupTimer);
-            if (!session.running)
-                continue;
-            this.outputStore.finish(session.outputLog,false);
+            if (!session.running){if(session.outputLog?.finishing)flushes.push(session.outputLog.finishing);continue;}
+            flushes.push(this.outputStore.finish(session.outputLog,false));
             if (options.preservePersistent && session.persistent && session.process?.detach) {
                 session.running = false;
                 session.resolveExit();
@@ -401,6 +401,7 @@ export class ProcessSessionManager {
         this.sessions.clear();
         this.handles.clear();
         this.registry.close();
+        return Promise.allSettled(flushes);
     }
     async waitForExit(session, yieldTimeMs) {
         let timer;
@@ -492,8 +493,14 @@ export class ProcessSessionManager {
                 }
                 : undefined,
         };
-        child.stdout.on("data", data => this.append(session,data));
-        child.stderr.on("data", data => this.append(session,data));
+        const capture=(stream,data)=>{
+            const flushed=this.append(session,data);
+            if(session.outputLog?.pendingBytes>1024*1024){
+                stream.pause();void flushed.finally(()=>{if(!stream.destroyed)stream.resume();});
+            }
+        };
+        child.stdout.on("data", data => capture(child.stdout,data));
+        child.stderr.on("data", data => capture(child.stderr,data));
         child.on("error", (error) => this.append(session, `${error.message}\n`));
         child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
     }
@@ -529,7 +536,12 @@ export class ProcessSessionManager {
             kill: (signal) => pty.kill(signal),
             resize: (columns, rows) => pty.resize(columns, rows),
         };
-        pty.onData((data) => this.append(session, data));
+        pty.onData(data=>{
+            const flushed=this.append(session,data);
+            if(session.outputLog?.pendingBytes>1024*1024&&typeof pty.pause==="function"){
+                pty.pause();void flushed.finally(()=>{try{pty.resume();}catch{}});
+            }
+        });
         pty.onExit(({ exitCode, signal }) => {
             this.finish(session, exitCode, signal === 0 ? undefined : String(signal));
         });
@@ -540,21 +552,28 @@ export class ProcessSessionManager {
         session.running = false;
         session.exitCode = exitCode;
         session.signal = signal;
-        session.resolveExit();
-        if(this.shuttingDown)return;
-        this.outputStore.finish(session.outputLog,true);
-        this.registry.markExited(session.processHandle, { exitCode, signal });
-        this.runtimeState?.appendEvent({
+        if(this.shuttingDown){session.resolveExit();return;}
+        // The actual exit is observed immediately. Delay the completed result
+        // until the queued log is flushed, not the entire service loop.
+        void this.outputStore.finish(session.outputLog,true).finally(()=>session.resolveExit());
+        const persistExit=()=>{
+          if(this.shuttingDown)return;
+          try{this.registry.markExited(session.processHandle, { exitCode, signal });}
+          catch(error){if(String(error?.code||"").startsWith("SQLITE_BUSY")){setTimeout(persistExit,250).unref();return;}throw error;}
+          try{this.runtimeState?.appendEvent({
             kind: "process.exited",
             subject: session.processHandle,
             workspaceId: session.workspaceId,
             payload: { pid: session.pid, exitCode, signal },
-        });
+          });}catch(error){if(!String(error?.code||"").startsWith("SQLITE_BUSY"))throw error;}
+        };
+        persistExit();
         this.scheduleRemoval(session);
     }
     append(session, output) {
-        this.outputStore.append(session.outputLog,output);
+        const flushed=this.outputStore.append(session.outputLog,output);
         session.buffer.append(Buffer.isBuffer(output)?output.toString("utf8"):output);
+        return flushed;
     }
     readOutput(input){
         const record=this.registry.get(input.processHandle);

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
@@ -230,7 +230,7 @@ export class WorkspaceRegistry {
         }
         else {
             root = this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
-            git = inspectGitMetadata(root);
+            git = await inspectGitMetadata(root);
         }
         const workspace = {
             id: session.id,
@@ -353,7 +353,7 @@ export class WorkspaceRegistry {
         });
     }
     async createWorkspaceContext(input) {
-        const git = inspectGitMetadata(input.root);
+        const git = await inspectGitMetadata(input.root);
         const workspace = {
             id: `ws_${randomBytes(5).toString("hex")}`,
             root: input.root,
@@ -588,23 +588,33 @@ async function canonicalPath(path) {
     }
 }
 
+// Coalesce identical root inspections without retaining stale metadata across
+// subsequent edits. Async subprocesses never block unrelated HTTP requests.
+const gitInspections=new Map();
+let gitActive=0;
+const gitQueue=[];
+async function withGitSlot(fn){
+    if(gitActive>=8)await new Promise(resolve=>gitQueue.push(resolve));
+    else gitActive++;
+    try{return await fn();}
+    finally{const next=gitQueue.shift();if(next)next();else gitActive--;}
+}
 function inspectGitMetadata(root) {
-    const invoke = (args) => {
-        const result = spawnSync("git", ["-C", root, ...args], {
-            encoding: "utf8",
-            windowsHide: true,
-            timeout: 5000,
+    const previous=gitInspections.get(root);
+    if(previous)return previous;
+    const operation=withGitSlot(async()=>{
+        const invoke=args=>new Promise(resolve=>{
+            execFile("git",["-C",root,...args],{encoding:"utf8",windowsHide:true,timeout:5000,maxBuffer:65536},
+                (error,stdout)=>resolve(error?undefined:String(stdout||"").trim()));
         });
-        return result.status === 0 ? (result.stdout ?? "").trim() : undefined;
-    };
-    const sha = invoke(["rev-parse", "HEAD"]);
-    if (!sha)
-        return { sha: undefined, branch: undefined, originUrl: undefined };
-    return {
-        sha,
-        branch: invoke(["branch", "--show-current"]) || "DETACHED",
-        originUrl: invoke(["remote", "get-url", "origin"]),
-    };
+        const sha=await invoke(["rev-parse","HEAD"]);
+        if(!sha)return {sha:undefined,branch:undefined,originUrl:undefined};
+        const [branch,originUrl]=await Promise.all([invoke(["branch","--show-current"]),invoke(["remote","get-url","origin"])]);
+        return {sha,branch:branch||"DETACHED",originUrl};
+    });
+    gitInspections.set(root,operation);
+    operation.finally(()=>{if(gitInspections.get(root)===operation)gitInspections.delete(root);}).catch(()=>{});
+    return operation;
 }
 export async function ensureCheckoutWorkspaceRoot(path, ops = { stat, mkdir }) {
     try {
