@@ -4899,6 +4899,10 @@ export function createServer(config = loadConfig(), options = {}) {
         resourceServerUrl,
         scopesSupported: config.oauth.scopes,
         resourceName: "DevSpace",
+        // Client credentials identify a registered integration; authorization
+        // remains bounded by access/rotating refresh tokens and owner consent.
+        // A surprise SDK 30-day client-secret cutoff breaks unattended jobs.
+        clientRegistrationOptions:{clientSecretExpirySeconds:0},
     }));
     app.options("/mcp-app-assets/{*asset}", (_req, res) => {
         setAssetHeaders(res);

@@ -27,11 +27,46 @@ function redirectHostAllowed(redirectUri, allowedHosts) {
     void allowedHosts;
     return true;
 }
+// Migration is deliberately limited to the previously authorized owner-local
+// Open WebUI callback and the SDK's exact legacy 30-day default. Never extend
+// an expired/revoked grant or an arbitrary custom expiration policy.
+const LEGACY_SECRET_TTL=30*24*60*60;
+function ownerLocalWebUi(client){
+    if(client.client_name!=="Open WebUI"||!client.client_secret||
+       !["client_secret_post","client_secret_basic"].includes(client.token_endpoint_auth_method)||
+       !Array.isArray(client.redirect_uris)||client.redirect_uris.length!==1)return false;
+    try{
+        const u=new URL(client.redirect_uris[0]);
+        return u.protocol==="http:"&&["127.0.0.1","localhost","[::1]"].includes(u.hostname)&&
+          u.port==="3000"&&u.pathname==="/oauth/clients/mcp:devspace/callback"&&!u.search&&!u.hash&&!u.username&&!u.password;
+    }catch{return false;}
+}
 export class SqliteOAuthStore {
     database;
     constructor(stateDir) {
         this.database = openDatabase(stateDir);
         this.deleteExpiredTokens(Math.floor(Date.now() / 1000));
+        this.migrateLegacyLocalClients();
+    }
+    migrateLegacyLocalClients(now=Math.floor(Date.now()/1000)){
+        const sql=this.database.sqlite;
+        const migrate=sql.transaction(()=>{
+            const rows=sql.prepare("select client_id,client_json from oauth_clients where exists (select 1 from oauth_refresh_tokens r where r.client_id=oauth_clients.client_id and r.expires_at > ?)").all(now);
+            let changed=0;
+            const update=sql.prepare("update oauth_clients set client_json=? where client_id=?");
+            for(const row of rows){
+                let client;try{client=JSON.parse(row.client_json);}catch{continue;}
+                if(!ownerLocalWebUi(client)||!Number.isSafeInteger(client.client_id_issued_at)||
+                   client.client_secret_expires_at!==client.client_id_issued_at+LEGACY_SECRET_TTL)continue;
+                // 0 means the registered credential itself has no scheduled
+                // expiry. Access/refresh TTL, rotation, scope and resource
+                // checks remain unchanged. No new grant is issued here.
+                client.client_secret_expires_at=0;
+                update.run(JSON.stringify(client),row.client_id);changed++;
+            }
+            return changed;
+        });
+        return migrate.immediate();
     }
     getClient(clientId) {
         const row = this.database.sqlite
