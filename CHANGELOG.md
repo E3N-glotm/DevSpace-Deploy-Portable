@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0（正式版）
+
+- 累计整合 dev1–dev9：MCP 大响应与断线恢复、并发负载治理、多网卡 SSH 与 Agent 自动恢复、Cloudflare HTTP/2 默认策略、OAuth 生命周期及 Open WebUI 配套补丁。
+- Linux Agent 1.1.50 修复 scoped CUDA 后代进程兼容性，保留权限限制并明确 procfs 例外。
+- 详细说明：[1.2.0 正式版说明](docs/releases/HOTFIX-1.2.0.md)。
+
 ## 1.1.69（正式版）
 
 - 2026-11-20 重制 blockmap 更新路径：仅暂存和事务替换变化文件，保留未变文件原位，缓存仅加速分析，安装后仍执行全量 SHA-256 校验；补齐真实阶段进度并优化 Range 请求。
