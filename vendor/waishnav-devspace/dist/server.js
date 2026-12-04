@@ -9,7 +9,8 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAgentRuntime } from "./agent-runtime.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
+import { ToolResultJournal,ReplayPool,toolDeliveryScope,deliveryOwner,compactToolResult,wireBytes,WIRE_BYTES } from "./transport-reliability.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -71,11 +72,11 @@ function mcpTaskActor(context,tool) {
 // across tunnels/VPN changes, so keeping abandoned sessions for a full day can
 // retain gigabytes of otherwise unreachable server state. Keep this cache
 // explicitly bounded instead of increasing V8's heap limit.
-const MCP_SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1_000;
+const MCP_SESSION_IDLE_TIMEOUT_MS = 2 * 60 * 60 * 1_000;
 const MCP_SESSION_CLEANUP_INTERVAL_MS = 60 * 1_000;
-const MCP_SESSION_MAX_ACTIVE = 32;
-const MCP_SESSION_HARD_MAX_ACTIVE = 96;
-const MCP_SESSION_MIN_RETENTION_MS = 2 * 60 * 1_000;
+const MCP_SESSION_MAX_ACTIVE = 96;
+const MCP_SESSION_HARD_MAX_ACTIVE = 256;
+const MCP_SESSION_MIN_RETENTION_MS = 10 * 60 * 1_000;
 const WORKSPACE_APP_URI_PREFIX = "ui://devspace/workspace-app";
 const LEGACY_CONTINUATION_GUARD_URI = "ui://devspace/continuation-guard.html";
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
@@ -368,7 +369,7 @@ function registerAppTool(server, name, definition, handler) {
             } : {}),
         }
         : definition;
-    return registerExtAppTool(server, name, guardedDefinition, async (input, context = {}) => {
+    const guardedHandler=async (input, context = {}) => {
         // Keep a model-only activity clock for durable continuation recovery.
         // Workspace App status/heartbeat calls are intentionally excluded so a
         // surviving iframe cannot make a truncated assistant turn look active.
@@ -603,6 +604,19 @@ function registerAppTool(server, name, definition, handler) {
                 ? { ...senderCapableResult.structuredContent, devspacePreFinalBarrier: barrier }
                 : senderCapableResult?.structuredContent,
         };
+    };
+    return registerExtAppTool(server,name,guardedDefinition,async(input,context={})=>{
+        const delivery=toolDeliveryScope.getStore();
+        try{
+            const result=await guardedHandler(input,context);
+            // Persist actual handler completion before SDK cancellation or
+            // a disconnected HTTP response can discard the result.
+            if(delivery?.receipt)await delivery.journal.complete(delivery.receipt,result).catch(()=>{});
+            return result;
+        }catch(error){
+            if(delivery?.receipt)await delivery.journal.fail(delivery.receipt).catch(()=>{});
+            throw error;
+        }
     });
 }
 const WRITE_TOOL_ANNOTATIONS = {
@@ -1890,7 +1904,8 @@ function processResult(snapshot) {
         : snapshot.signal
             ? `Process exited after signal ${snapshot.signal}.`
             : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
-    return snapshot.output ? `${snapshot.output.replace(/\n$/, "")}\n${status}` : status;
+    const hint=snapshot.outputTruncated?"\nOutput page is limited. For local commands use process_log_read with processHandle; for remote commands use process_attach to drain the retained cursor.":"";
+    return (snapshot.output ? snapshot.output.replace(/\n$/,"")+"\n"+status : status)+hint;
 }
 function processOutputSchema() {
     return resultOutputSchema({
@@ -2202,6 +2217,21 @@ function registerCodexProcessTools(server, config, workspaces, processSessions, 
             charactersWritten: chars?.length ?? 0,
             resize: columns || rows ? { columns, rows } : undefined,
         });
+    });
+    registerAppTool(server,"process_log_read",{
+        title:"Read full local process output",
+        description:"Read captured local process output using a byte offset without draining the live output buffer. Use after outputTruncated or an interrupted MCP result. Linux Agent 1.1.50 uses its existing durable process_attach cursor; random-access remote log reading requires a future compatible Agent.",
+        inputSchema:{workspaceId:z.string(),processHandle:z.string(),offset:z.number().int().nonnegative().optional(),
+            maxBytes:z.number().int().min(1).max(65536).optional(),encoding:z.enum(["text","base64"]).optional()},
+        ...toolWidgetDescriptorMeta(config,"runtime"),
+        annotations:READ_ONLY_TOOL_ANNOTATIONS,
+        outputSchema:resultOutputSchema({page:z.unknown()}),
+    },async input=>{
+        const workspace=workspaces.getWorkspace(input.workspaceId);
+        if(isRemoteWorkspace(workspace))throw Error("Random-access log paging is not supported by this Linux Agent version; use process_attach to drain its retained cursor.");
+        const page=processSessions.readOutput(input);
+        return {content:[textBlock("Process log offset="+page.offset+" nextOffset="+page.nextOffset+" totalBytes="+page.totalBytes+"\n"+page.data)],
+            structuredContent:{result:page.data,page:{...page,data:undefined}}};
     });
     registerAppTool(server, "process_list", {
         title: "List processes",
@@ -3086,7 +3116,8 @@ function createMcpServer(config, workspaces, reviewCheckpoints, processSessions,
         version: DEVSPACE_SERVER_VERSION,
         description: "Local coding workspace and durable execution runtime for MCP clients, with persistent processes, sessions, diagnostics, events, permission rules, and local plugins.",
     }, {
-        instructions: runtimeServices.internalAgentTools ? undefined : serverInstructions(config)+mandatoryModelInstruction,
+        instructions: runtimeServices.internalAgentTools ? undefined : serverInstructions(config)+mandatoryModelInstruction+
+            " If a tool response disconnects, times out, or exceeds the transport budget, use tool_result_list/status/read to recover its durable receipt before repeating any mutating operation. Read large results by nextOffset, never replay a write just because its response was lost.",
     });
     // The in-process client shares tool handlers, but has its own task
     // lifecycle and cannot perform ChatGPT conversation control.
@@ -3134,6 +3165,45 @@ function createMcpServer(config, workspaces, reviewCheckpoints, processSessions,
             return workspaceAppResourceResult(config, LEGACY_CONTINUATION_GUARD_URI);
         },
     );
+    if(!runtimeServices.internalAgentTools){
+        const context=()=>{
+            const delivery=toolDeliveryScope.getStore();
+            if(!delivery?.owner||!delivery.journal)throw Error("Authenticated receipt scope required.");
+            return delivery;
+        };
+        // These read-only recovery tools deliberately bypass ordinary task
+        // admission and must remain callable after a transport disconnect.
+        server.registerTool("tool_result_list",{
+            title:"Find recent tool execution receipts",
+            description:"Find recent actual tool executions in the authenticated conversation/client scope, including completed, executing and uncertain outcomes. Use before retrying a failed or disconnected tool. Never reruns the original operation.",
+            inputSchema:{tool:z.string().max(200).optional(),workspaceId:z.string().max(200).optional(),limit:z.number().int().min(1).max(50).optional()},
+            annotations:READ_ONLY_TOOL_ANNOTATIONS,
+        },async(input)=>{
+            const d=context(),records=await d.journal.list(d.owner,input);
+            return {content:[textBlock(JSON.stringify(records,null,2))],structuredContent:{records}};
+        });
+        server.registerTool("tool_result_status",{
+            title:"Inspect an execution receipt",
+            description:"Read the recorded execution and delivery state, without executing the original tool again.",
+            inputSchema:{receiptId:z.string().uuid()},annotations:READ_ONLY_TOOL_ANNOTATIONS,
+        },async({receiptId})=>{
+            const d=context(),record=await d.journal.status(d.owner,receiptId);
+            return {content:[textBlock(JSON.stringify(record,null,2))],structuredContent:record};
+        });
+        server.registerTool("tool_result_read",{
+            title:"Read a preserved tool result page",
+            description:"Read exact preserved result text, serialized JSON, or a binary attachment's base64 data by offset. Follow nextOffset until null. Large responses are retained instead of being silently truncated. The original operation is not executed again.",
+            inputSchema:{receiptId:z.string().uuid(),view:z.enum(["text","json","attachment"]).optional(),
+                offset:z.number().int().nonnegative().optional(),maxChars:z.number().int().min(2).max(60000).optional(),
+                blockIndex:z.number().int().nonnegative().optional()},
+            annotations:READ_ONLY_TOOL_ANNOTATIONS,
+        },async({receiptId,...input})=>{
+            const d=context(),page=await d.journal.page(d.owner,receiptId,input);
+            const {text,...meta}=page;
+            const label="Receipt "+receiptId+" "+page.view+" offset="+page.offset+" nextOffset="+(page.nextOffset??"end")+" totalChars="+page.totalChars;
+            return {content:[textBlock(label+"\n"+text)],structuredContent:{...meta,result:text}};
+        });
+    }
     registerDoctorTool(server, config, processSessions, runtimeServices.runtimeState);
     registerRuntimeStateTools(server, config, workspaces, runtimeServices.runtimeState, runtimeServices.fileWatches, runtimeServices.permissionRules, processSessions, runtimeServices.remoteAgents, runtimeServices.continuationSupervisor);
     registerPluginManagementTools(server, config, workspaces, runtimeServices.pluginManager);
@@ -4467,14 +4537,42 @@ export function createServer(config = loadConfig(), options = {}) {
     const allowedHosts = config.allowedHosts.includes("*")
         ? undefined
         : Array.from(new Set([config.host, ...config.allowedHosts]));
-    const app = createMcpExpressApp({
-        host: config.host,
-        ...(allowedHosts ? { allowedHosts } : {}),
+    // Mirror the SDK's host-header protection before parsing. The SDK helper
+    // otherwise installs express.json() with a hidden 100 KiB default.
+    const app=express();
+    if(allowedHosts)app.use(hostHeaderValidation(allowedHosts));
+    else if(["127.0.0.1","localhost","::1"].includes(config.host))app.use(localhostHostValidation());
+    else if(["0.0.0.0","::"].includes(config.host))console.warn("MCP host wildcard; authenticated access still required.");
+    app.use("/mcp",express.json({limit:"4mb"}),(error,req,res,next)=>{
+        if(error?.type==="entity.too.large"){sendJsonRpcError(res,413,-32000,"MCP request exceeds the 4 MiB body budget. Split large writes into smaller operations.");return;}
+        if(error instanceof SyntaxError){sendJsonRpcError(res,400,-32700,"Invalid JSON request.");return;}
+        next(error);
     });
+    const defaultJson=express.json();
+    app.use((req,res,next)=>req.path==="/mcp"?next():defaultJson(req,res,next));
+    const resultJournal=new ToolResultJournal(config.stateDir);
+    const replayPool=new ReplayPool();
+    const streamHealth={startedAt:new Date().toISOString(),requests:0,finished:0,premature:0,
+        oversized:0,replayed:0,unknownSession:0,errors:0,active:0,lastPrematureAt:null};
+    const healthDir=process.env.DEVSPACE_PORTABLE_RUN_DIR||resolve(config.stateDir,"..","run");
+    const healthFile=resolve(healthDir,"mcp-stream-health.json");
+    const flushStreamHealth=()=>{
+        try{
+            mkdirSync(healthDir,{recursive:true});
+            const temp=healthFile+".tmp-"+process.pid;
+            writeFileSync(temp,JSON.stringify({...streamHealth,updatedAt:new Date().toISOString(),sessions:transports.size}));
+            // Avoid a transient absent-file window on the supervisor.
+            createRequire(import.meta.url)("node:fs").renameSync(temp,healthFile);
+        }catch{}
+    };
+    const healthTimer=setInterval(flushStreamHealth,15000);healthTimer.unref();
     const transports = new McpSessionRegistry({
         maxSessions: MCP_SESSION_MAX_ACTIVE,
         hardMaxSessions: MCP_SESSION_HARD_MAX_ACTIVE,
         minRetentionMs: MCP_SESSION_MIN_RETENTION_MS,
+        onEvict:(entry,reason)=>logEvent(config.logging,"info","mcp_session_evicted",{
+            reason,sessionIdPrefix:sessionIdPrefix(entry.sessionId),idleMs:Date.now()-entry.lastActivityAt,registrySize:transports.size
+        }),
     });
     const mcpUrl = new URL("/mcp", config.publicBaseUrl);
     const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
@@ -4748,6 +4846,19 @@ export function createServer(config = loadConfig(), options = {}) {
         const requestId = randomUUID();
         const startedAt = performance.now();
         res.locals.requestId = requestId;
+        if(req.path==="/mcp"&&req.method==="POST"){
+            streamHealth.requests++;streamHealth.active++;
+            let finished=false;
+            res.once("finish",()=>{finished=true;streamHealth.finished++;});
+            res.once("close",()=>{
+                streamHealth.active=Math.max(0,streamHealth.active-1);
+                if(!finished&&!res.writableFinished){
+                    streamHealth.premature++;streamHealth.lastPrematureAt=new Date().toISOString();
+                    logEvent(config.logging,"warn","mcp_response_premature_close",{requestId,
+                        durationMs:Math.round(performance.now()-startedAt),sessionIdPrefix:sessionIdPrefix(req.header("mcp-session-id"))});
+                }
+            });
+        }
         res.on("finish", () => {
             const path = requestPath(req);
             if (!config.logging.requests)
@@ -4907,9 +5018,10 @@ export function createServer(config = loadConfig(), options = {}) {
             let initializedServer;
             let sessionLease;
             if (sessionId) {
-                sessionLease = transports.acquire(sessionId);
+                sessionLease = transports.acquire(sessionId,req.auth?.clientId);
                 transport = sessionLease?.transport;
                 if (!transport) {
+                    streamHealth.unknownSession++;
                     logEvent(config.logging, "warn", "mcp_session_missing", {
                         requestId,
                         sessionIdPrefix: sessionIdPrefix(sessionId),
@@ -4923,9 +5035,10 @@ export function createServer(config = loadConfig(), options = {}) {
             else if (initializeRequest) {
                 transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: () => randomUUID(),
+                    eventStore:replayPool.session(),retryInterval:1500,
                     onsessioninitialized: (newSessionId) => {
                         if (transport)
-                            transports.register(newSessionId, transport);
+                            transports.register(newSessionId, transport,{authClientId:req.auth?.clientId});
                         logEvent(config.logging, "info", "mcp_session_created", {
                             requestId,
                             sessionIdPrefix: sessionIdPrefix(newSessionId),
@@ -4933,6 +5046,36 @@ export function createServer(config = loadConfig(), options = {}) {
                         });
                     },
                 });
+                const send=transport.send.bind(transport);
+                transport.send=async(message,options)=>{
+                    const delivery=toolDeliveryScope.getStore();
+                    let receipt=delivery?.receipt;
+                    if(message?.result&&receipt&&delivery?.journal){
+                        await delivery.journal.complete(receipt,message.result).catch(()=>{});
+                    }
+                    if(wireBytes(message)>WIRE_BYTES){
+                        streamHealth.oversized++;
+                        // Tools outside registerAppTool and oversized resources
+                        // still receive a durable receipt when authenticated.
+                        if(!receipt&&delivery?.owner&&message?.result){
+                            try{
+                                const started=await resultJournal.begin({owner:delivery.owner,tool:delivery.method||"mcp-response",
+                                    args:{},requestId:delivery.requestId});
+                                receipt=started.receipt;
+                                await resultJournal.complete(receipt,message.result);
+                            }catch{}
+                        }
+                        message=compactToolResult(message,receipt);
+                    }
+                    try{
+                        await send(message,options);
+                        if(receipt&&receipt.delivery!=="interrupted")await resultJournal.mark(receipt,"server-sent").catch(()=>{});
+                    }catch(error){
+                        streamHealth.errors++;
+                        if(receipt)await resultJournal.mark(receipt,"interrupted").catch(()=>{});
+                        throw error;
+                    }
+                };
                 transport.onclose = () => {
                     const closedSessionId = transport?.sessionId;
                     if (closedSessionId && transports.remove(closedSessionId)) {
@@ -5027,11 +5170,46 @@ export function createServer(config = loadConfig(), options = {}) {
                         return;
                     }
                 }
-                if(call){
-                    await modelWorkflowRequestScope.run({scope},()=>
-                        transport.handleRequest(req,res,req.body));
-                }else{
-                    await transport.handleRequest(req,res,req.body);
+                if(req.header("last-event-id"))streamHealth.replayed++;
+                const owner=deliveryOwner(req.auth,openAiConversationScopeId(call?._meta));
+                let receipt;
+                if(call&&owner){
+                    try{
+                        const started=await resultJournal.begin({owner,sessionId,rpcId:req.body.id,
+                            tool:String(call.name||""),args:call.arguments||{},requestId});
+                        receipt=started.receipt;
+                        if(started.retry){
+                            streamHealth.replayed++;
+                            const cached=await resultJournal.replay(receipt);
+                            const message=compactToolResult({jsonrpc:"2.0",id:req.body.id,result:cached},receipt);
+                            // Same authenticated session + request ID + arguments.
+                            // Do not submit a second mutation to the SDK.
+                            if(String(req.header("accept")||"").includes("text/event-stream")){
+                                res.status(200).set({"Content-Type":"text/event-stream","Cache-Control":"no-cache",
+                                    ...(sessionId?{"Mcp-Session-Id":sessionId}:{})});
+                                res.end("event: message\ndata: "+JSON.stringify(message)+"\n\n");
+                            }else res.status(200).json(message);
+                            return;
+                        }
+                    }catch(error){
+                        // Do not execute a mutation when its receipt cannot be
+                        // durably created. Return an actionable error.
+                        logEvent(config.logging,"warn","mcp_receipt_admission_failed",{requestId});
+                        sendJsonRpcError(res,503,-32000,"Unable to persist execution receipt; tool was not started.");
+                        return;
+                    }
+                }
+                if(receipt)res.once("close",()=>{
+                    if(!res.writableFinished)void resultJournal.mark(receipt,"interrupted").catch(()=>{});
+                });
+                const delivery={journal:resultJournal,owner,receipt,requestId,method:req.body?.method};
+                try{
+                    await toolDeliveryScope.run(delivery,()=>call
+                        ?modelWorkflowRequestScope.run({scope},()=>transport.handleRequest(req,res,req.body))
+                        :transport.handleRequest(req,res,req.body));
+                }catch(error){
+                    if(receipt)await resultJournal.mark(receipt,"interrupted").catch(()=>{});
+                    throw error;
                 }
             }
             finally {
@@ -5110,6 +5288,8 @@ export function createServer(config = loadConfig(), options = {}) {
         close: () => {
             closePromise ??= (async () => {
                 clearInterval(sessionCleanupTimer);
+                clearInterval(healthTimer);
+                flushStreamHealth();
                 clearInterval(continuationProcessGuardTimer);
                 continuationSupervisor.stop();
                 await agentRuntime.close();

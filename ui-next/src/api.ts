@@ -14,12 +14,14 @@ export type Config = {
   toolMode: string; hasOwnerToken: boolean; hasNgrokToken: boolean; hasCloudflareToken: boolean;
   ngrokProxyUrl: string; features: Record<string, boolean>; mcpUrl: string;
   portableDisplayVersion: string;
+  cloudflareQuicEnabled?: boolean;
   autoContinuationEnabled?:boolean;
   forceModelWorkflowEnabled?:boolean;
 };
 export type Settings = {
   provider: Provider; publicBaseUrl: string; port: number; allowedRoots: string[];
   permissions: Permission; toolMode: string; ngrokProxyUrl: string;
+  cloudflareQuicEnabled?: boolean;
   fileScopeMode: 'selected' | 'all'; operationMode: 'standard' | 'full' | 'custom';
   allowAllFixedDrives?: boolean;
   ngrokToken?: string; cloudflareToken?: string; ownerToken?: string;

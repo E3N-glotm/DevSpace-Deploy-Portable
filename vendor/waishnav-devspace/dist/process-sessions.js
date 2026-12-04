@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { ProcessOutputStore } from "./process-output-store.js";
 import { resolveShellCommand, terminateProcessTree } from "./process-platform.js";
 import { ProcessRegistryStore, processExists } from "./process-registry.js";
 
@@ -193,6 +194,7 @@ export class ProcessSessionManager {
         if (!options.stateDir)
             throw new Error("ProcessSessionManager requires stateDir for the persistent process registry.");
         this.registry = new ProcessRegistryStore(options.stateDir);
+        this.outputStore=new ProcessOutputStore(options.stateDir);
         this.recoveredProcesses = this.registry.reconcilePreviousRuntime();
         this.runtimeState = options.runtimeState;
         for (const process of this.recoveredProcesses) {
@@ -217,6 +219,7 @@ export class ProcessSessionManager {
         this.sessions.set(session.id, session);
         this.handles.set(session.processHandle, session);
         try {
+            session.outputLog=this.outputStore.open(session.workspaceId,session.processHandle);
             if (input.tty)
                 await this.startPty(session, input);
             else
@@ -248,6 +251,7 @@ export class ProcessSessionManager {
             });
         }
         catch (error) {
+            this.outputStore.finish(session.outputLog,false);
             this.sessions.delete(session.id);
             this.handles.delete(session.processHandle);
             throw error;
@@ -372,11 +376,13 @@ export class ProcessSessionManager {
         return [...this.sessions.values()].filter((session) => session.running).length;
     }
     shutdown(options = {}) {
+        this.shuttingDown=true;
         for (const session of this.sessions.values()) {
             if (session.cleanupTimer)
                 clearTimeout(session.cleanupTimer);
             if (!session.running)
                 continue;
+            this.outputStore.finish(session.outputLog,false);
             if (options.preservePersistent && session.persistent && session.process?.detach) {
                 session.running = false;
                 session.resolveExit();
@@ -486,8 +492,8 @@ export class ProcessSessionManager {
                 }
                 : undefined,
         };
-        child.stdout.on("data", (data) => this.append(session, data.toString("utf8")));
-        child.stderr.on("data", (data) => this.append(session, data.toString("utf8")));
+        child.stdout.on("data", data => this.append(session,data));
+        child.stderr.on("data", data => this.append(session,data));
         child.on("error", (error) => this.append(session, `${error.message}\n`));
         child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
     }
@@ -535,6 +541,8 @@ export class ProcessSessionManager {
         session.exitCode = exitCode;
         session.signal = signal;
         session.resolveExit();
+        if(this.shuttingDown)return;
+        this.outputStore.finish(session.outputLog,true);
         this.registry.markExited(session.processHandle, { exitCode, signal });
         this.runtimeState?.appendEvent({
             kind: "process.exited",
@@ -545,7 +553,14 @@ export class ProcessSessionManager {
         this.scheduleRemoval(session);
     }
     append(session, output) {
-        session.buffer.append(output);
+        this.outputStore.append(session.outputLog,output);
+        session.buffer.append(Buffer.isBuffer(output)?output.toString("utf8"):output);
+    }
+    readOutput(input){
+        const record=this.registry.get(input.processHandle);
+        const live=this.handles.get(input.processHandle);
+        if((record?.workspaceId??live?.workspaceId)!==input.workspaceId)throw Error("Unknown process or workspace mismatch");
+        return this.outputStore.read(input.workspaceId,input.processHandle,input);
     }
     consume(session, maxOutputTokens) {
         const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);

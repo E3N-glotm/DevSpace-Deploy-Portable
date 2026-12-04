@@ -64,9 +64,9 @@ const BASH_EXE = path.join(ROOT, "runtime", "git", "bin", "bash.exe");
 const CURL_EXE = path.join(ROOT, "runtime", "git", "mingw64", "bin", "curl.exe");
 const NGROK_EXE = path.join(ROOT, "runtime", "ngrok", "ngrok.exe");
 const CLOUDFLARED_EXE = path.join(ROOT, "runtime", "cloudflared", "cloudflared.exe");
-const CLOUDFLARED_VERSION = "2026.7.3";
+const CLOUDFLARED_VERSION = "2026.12.0";
 const CLOUDFLARED_DOWNLOAD_URL = `https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-windows-amd64.exe`;
-const CLOUDFLARED_SHA256 = "8635da433b6df8194746e88ed9d2589566c20e38bfc2a80e431a348b7c765841";
+const CLOUDFLARED_SHA256 = "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba";
 const CLI_FILE = path.join(ROOT, "app", "node_modules", "@waishnav", "devspace", "dist", "cli.js");
 const PLUGIN_ADMIN_FILE = path.join(ROOT, "app", "plugin-admin.mjs");
 const REVIEW_MANAGER_FILE = path.join(ROOT, "app", "node_modules", "@waishnav", "devspace", "dist", "review-checkpoints.js");
@@ -84,7 +84,7 @@ const TASK_TUNNEL = "DevSpace Portable Tunnel";
 const LEGACY_TASK_NGROK = "DevSpace Portable ngrok Tunnel";
 const LOCAL_RESTART_TASK_PREFIX = "DevSpace Portable Local Restart ";
 const PORTABLE_VERSION = "1.1.70";
-const PORTABLE_DEV_ITERATION = "dev6";
+const PORTABLE_DEV_ITERATION = "dev7";
 const PORTABLE_DISPLAY_VERSION = PORTABLE_DEV_ITERATION
   ? `${PORTABLE_VERSION} ${PORTABLE_DEV_ITERATION}`
   : PORTABLE_VERSION;
@@ -525,6 +525,9 @@ async function configure(input) {
   const localOnly = input.localOnly === true;
   const priorProvider = normalizeTunnelProvider(priorDeployment.tunnelProvider || "ngrok");
   const tunnelProvider = normalizeTunnelProvider(input.tunnelProvider || priorProvider);
+  if(input.cloudflareQuicEnabled!==undefined&&typeof input.cloudflareQuicEnabled!=="boolean")
+    throw new Error("Invalid Cloudflare QUIC setting; expected boolean.");
+  const cloudflareQuicEnabled = input.cloudflareQuicEnabled===undefined ? priorDeployment.cloudflareQuicEnabled===true : input.cloudflareQuicEnabled===true;
   const priorToolMode = normalizeToolMode(priorDeployment.toolMode || "codex");
   const toolMode = normalizeToolMode(input.toolMode || priorToolMode);
   const requestedScope = input.fileScopeMode;
@@ -647,6 +650,7 @@ async function configure(input) {
     formatVersion: 5,
     localOnly,
     tunnelProvider,
+    cloudflareQuicEnabled,
     toolMode,
     permissions,
     features,
@@ -668,6 +672,7 @@ async function configure(input) {
   return {
     ok: true,
     tunnelProvider,
+    cloudflareQuicEnabled,
     toolMode,
     permissions,
     features,
@@ -4433,6 +4438,13 @@ async function statusText() {
       `\nObserved tunnels: ${agent.tunnels.length ? agent.tunnels.map((item) => `${item.publicUrl} -> ${item.target}`).join("; ") : "none"}`;
   } else {
     tunnelDetails += `\nPinned cloudflared: ${CLOUDFLARED_VERSION}`;
+    const reliability=tunnelNetwork?.cloudflareReliability;
+    tunnelDetails+="\nQUIC preference: "+(deployment.cloudflareQuicEnabled===true?"enabled":"disabled")+
+      "\nEffective edge protocol: "+(reliability?.effectiveProtocol||"not observed")+
+      "\nRecent edge incidents: "+Number(reliability?.incidents||0)+
+      "\nCloudflare DNS degraded: "+(reliability?.dnsDegraded===true?"yes":"no")+
+      "\nMCP premature response closes: "+Number(tunnelNetwork?.mcpStreamHealth?.premature||0)+
+      "\nMCP replay/retry requests: "+Number(tunnelNetwork?.mcpStreamHealth?.replayed||0);
   }
   if (tunnelNetwork) {
     tunnelDetails +=
@@ -4875,6 +4887,7 @@ function showConfig() {
     configured: fs.existsSync(CONFIG_FILE) && fs.existsSync(AUTH_FILE),
     localOnly: deployment.localOnly === true,
     tunnelProvider,
+    cloudflareQuicEnabled: deployment.cloudflareQuicEnabled===true,
     toolMode: normalizeToolMode(deployment.toolMode || "codex"),
     permissions: normalizePermissionSettings(deployment.permissions || config.permissions || { profile: "workspace" }),
     features: normalizeFeatureSettings(deployment.features || config.features || {}),

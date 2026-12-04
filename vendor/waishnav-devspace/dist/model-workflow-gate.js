@@ -21,12 +21,13 @@ const EXEMPT = new Set([
     "agent_task_start","agent_task_list","agent_task_status","agent_task_events","agent_task_accept",
     "agent_task_pause","agent_task_resume","agent_task_cancel",
     "continuation_task", "continuation_anchor", "continuation_sender",
+    "tool_result_list","tool_result_status","tool_result_read",
     "doctor", "doctor_history", "capabilities", "health", "plugin_list", "plugin_read", "permission_rules_list", "process_list", "audit_log_list", "session_list", "memory_list", "hook_list",
 ]);
 const READ_ONLY = new Set([
     "read", "read_file", "ls", "list_directory", "grep", "grep_files", "glob", "find_files",
     "read_attachment", "show_changes", "session_changes",
-    "session_list", "audit_log_list", "event_poll", "file_watch_poll",
+    "session_list", "audit_log_list", "event_poll", "file_watch_poll", "process_log_read",
     "file_watch_list", "process_list", "process_attach",
     "plugin_list", "plugin_read", "plugin_query", "permission_rules_list",
     "permission_rules_test", "memory_list", "hook_list",

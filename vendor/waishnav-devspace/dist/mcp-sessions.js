@@ -4,11 +4,14 @@ export class McpSessionRegistry {
     maxSessions;
     hardMaxSessions;
     minRetentionMs;
+    recentCreates=[];
+    onEvict;
     constructor(options = {}) {
         this.now = options.now ?? Date.now;
         this.maxSessions = Math.max(1, Number(options.maxSessions ?? 32));
         this.hardMaxSessions = Math.max(this.maxSessions, Number(options.hardMaxSessions ?? this.maxSessions * 3));
         this.minRetentionMs = Math.max(0, Number(options.minRetentionMs ?? 2 * 60_000));
+        this.onEvict=options.onEvict;
     }
     get size() {
         return this.sessions.size;
@@ -20,10 +23,19 @@ export class McpSessionRegistry {
             protocolVersion: metadata.protocolVersion,
             clientCapabilities: metadata.clientCapabilities,
             clientVersion: metadata.clientVersion,
+            authClientId:metadata.authClientId,
             lastActivityAt: this.now(),
             inFlight: 0,
         });
-        void this.trimTo(this.maxSessions, sessionId);
+        this.recentCreates.push(this.now());
+        this.recentCreates=this.recentCreates.filter(t=>this.now()-t<=this.minRetentionMs).slice(-this.hardMaxSessions);
+        void this.trimTo(this.targetSessions(), sessionId);
+    }
+    targetSessions(){
+        // Accommodate bursts of reconnects without evicting recently used
+        // sessions. Never exceed the explicit hard bound for idle sessions.
+        this.recentCreates=this.recentCreates.filter(t=>this.now()-t<=this.minRetentionMs);
+        return Math.min(this.hardMaxSessions,Math.max(this.maxSessions,2*this.recentCreates.length));
     }
     updateMetadata(sessionId, metadata = {}) {
         const entry = this.sessions.get(sessionId);
@@ -59,9 +71,9 @@ export class McpSessionRegistry {
         entry.lastActivityAt = this.now();
         return entry.transport;
     }
-    acquire(sessionId) {
+    acquire(sessionId,authClientId) {
         const entry = this.sessions.get(sessionId);
-        if (!entry)
+        if (!entry||(entry.authClientId&&entry.authClientId!==authClientId))
             return undefined;
         entry.lastActivityAt = this.now();
         entry.inFlight += 1;
@@ -80,7 +92,7 @@ export class McpSessionRegistry {
                 // Capacity pressure may have been deferred while every old
                 // session was serving a request. Re-evaluate after the request
                 // finishes, but never synchronously close from the request path.
-                void this.trimTo(this.maxSessions);
+                void this.trimTo(this.targetSessions());
             },
         };
     }
@@ -123,6 +135,7 @@ export class McpSessionRegistry {
             if (!entry || !this.sessions.delete(entry.sessionId))
                 continue;
             removed.push({ sessionId: entry.sessionId, transport: entry.transport });
+            try{this.onEvict?.(entry,"soft_capacity");}catch{}
         }
         // Keep memory bounded even under a pathological reconnect storm. The
         // hard limit is higher than the steady-state target, and still never
@@ -134,6 +147,7 @@ export class McpSessionRegistry {
             if (!entry || !this.sessions.delete(entry.sessionId))
                 continue;
             removed.push({ sessionId: entry.sessionId, transport: entry.transport });
+            try{this.onEvict?.(entry,"hard_capacity");}catch{}
         }
         return closeSessions(removed);
     }

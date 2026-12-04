@@ -345,6 +345,7 @@ function validateSettings(input) {
   return {
     localOnly: input.provider === 'local',
     tunnelProvider: input.provider === 'local' ? 'ngrok' : input.provider,
+    ...(typeof input.cloudflareQuicEnabled==='boolean'?{cloudflareQuicEnabled:input.cloudflareQuicEnabled}:{}),
     publicBaseUrl: input.provider === 'local' ? '' : input.publicBaseUrl,
     allowedRoots: input.allowedRoots, port, toolMode: input.toolMode || 'codex',
     fileScopeMode,

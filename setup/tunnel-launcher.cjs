@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const childProcess = require("child_process");
+const {cloudflareArgs,TunnelReliability}=require("./tunnel-reliability.cjs");
 
 const root = path.resolve(__dirname, "..");
 const configDir = process.env.DEVSPACE_PORTABLE_CONFIG_DIR
@@ -37,7 +38,7 @@ const requestedProvider = (isNetworkSelfTest || isPublicHealthSelfTest)
   ? (String(process.env.DEVSPACE_TEST_TUNNEL_PROVIDER || "ngrok").toLowerCase() === "cloudflare" ? "cloudflare" : "ngrok")
   : requestedExecutable.toLowerCase().endsWith("cloudflared.exe") ? "cloudflare" : "ngrok";
 const NETWORK_POLL_MS = 5_000;
-const PUBLIC_HEALTH_POLL_MS = 15_000;
+const PUBLIC_HEALTH_POLL_MS = 30_000;
 const PUBLIC_HEALTH_FAILURE_THRESHOLD = 3;
 const PUBLIC_HEALTH_AGENT_MISMATCH_THRESHOLD = 3;
 // Cloudflared has no ngrok-style authenticated agent API. Require sustained
@@ -45,6 +46,7 @@ const PUBLIC_HEALTH_AGENT_MISMATCH_THRESHOLD = 3;
 const PUBLIC_HEALTH_CLOUDFLARE_FAILURE_THRESHOLD = 12;
 const PUBLIC_HEALTH_RESTART_COOLDOWN_MS = 5 * 60_000;
 const PUBLIC_HEALTH_CLOUDFLARE_MAX_COOLDOWN_MS = 30 * 60_000;
+const reliability=new TunnelReliability({logFile:path.join(root,"logs","cloudflared.log")});
 let child = null;
 let stopping = false;
 let restartTimer = null;
@@ -81,7 +83,6 @@ function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporary = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  fs.rmSync(file, { force: true });
   fs.renameSync(temporary, file);
 }
 
@@ -110,6 +111,7 @@ function deploymentRuntime() {
   const deployment = readJson(deploymentFile, {});
   return {
     publicBaseUrl: String(deployment.publicBaseUrl || "").replace(/\/$/, ""),
+    cloudflareQuicEnabled: deployment.cloudflareQuicEnabled===true,
     port: Number(deployment.port || 7676),
   };
 }
@@ -563,6 +565,8 @@ function writeNetworkState(network, extra = {}) {
     reconnectCount,
     lastReconnectAt: lastReconnectAt || null,
     ...network,
+    ...(requestedProvider==="cloudflare"?{cloudflareReliability:reliability.snapshot()}:{}),
+    mcpStreamHealth:readJson(path.join(runDir,"mcp-stream-health.json"),null),
     ...extra,
     updatedAt: new Date().toISOString(),
   });
@@ -580,11 +584,19 @@ function terminateChild(reason = "network-transition") {
 
 function launchChild(network, extra = {}) {
   if (stopping || network.paused || fs.existsSync(stopFile)) return;
-  child = childProcess.spawn(requestedExecutable, process.argv.slice(3), {
+  const args=requestedProvider==="cloudflare"
+    ?cloudflareArgs(process.argv.slice(3),reliability.protocol):process.argv.slice(3);
+  const env=childEnvironment(network);
+  if(requestedProvider==="cloudflare"){
+    // CLI flag is authoritative; discard an inherited override.
+    delete env.TUNNEL_TRANSPORT_PROTOCOL;
+    reliability.start();
+  }
+  child = childProcess.spawn(requestedExecutable, args, {
     cwd: root,
     stdio: "inherit",
     windowsHide: true,
-    env: childEnvironment(network),
+    env,
   });
   writePid(pidFile, child.pid);
   writeNetworkState(network, { ...extra, childPid: child.pid, status: "running" });
@@ -620,6 +632,7 @@ function networkConfigurationSignature(network) {
     proxyUrl: network.proxyUrl,
     reason: network.reason,
     compatibility: network.compatibility,
+    ...(requestedProvider==="cloudflare"?{quic:reliability.requestedQuic}:{}),
   });
 }
 
@@ -651,6 +664,7 @@ function reconcile() {
     return;
   }
   const network = resolveNetworkState();
+  if(requestedProvider==="cloudflare")reliability.setPolicy(deploymentRuntime().cloudflareQuicEnabled);
   const configurationSignature = networkConfigurationSignature(network);
   if (!lastConfigurationSignature) {
     lastConfigurationSignature = configurationSignature;
@@ -678,6 +692,15 @@ function reconcile() {
       appliedPathSignature: lastObservedPathSignature || network.pathSignature || null,
     });
     return;
+  }
+  if(requestedProvider==="cloudflare"){
+    reliability.poll();
+    if(reliability.shouldFallback()){
+      reliability.fallback();reconnectCount++;lastReconnectAt=new Date().toISOString();
+      terminateChild("quic-transport-degraded-fallback-http2");
+      writeNetworkState(network,{status:"recovering",transition:"quic-fallback-http2"});
+      scheduleReconcile(1500);return;
+    }
   }
   if (maybeRecoverPublicEndpoint(network)) return;
   writeNetworkState(network, {

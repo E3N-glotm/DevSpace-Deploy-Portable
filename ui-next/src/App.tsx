@@ -37,6 +37,7 @@ function fromConfig(c: Config): Settings {
     allowAllFixedDrives: initialFileScope(c) === 'all',
     permissions: c.permissions || workspace, toolMode: c.toolMode || 'codex',
     ngrokProxyUrl: c.ngrokProxyUrl || '',
+    cloudflareQuicEnabled: c.cloudflareQuicEnabled===true,
   };
 }
 const steps = ['欢迎','使用方式','网络连接','文件范围','操作权限','检查配置','部署完成'];
@@ -390,6 +391,7 @@ export function App() {
               <SecretField key={selectedSecret+secretRevision} kind={selectedSecret} configured={selectedSecret==='ngrok'?config.hasNgrokToken:config.hasCloudflareToken}
                 value={selectedSecret==='ngrok'?draft.ngrokToken||'':draft.cloudflareToken||''} onChange={v=>update(selectedSecret==='ngrok'?{ngrokToken:v}:{cloudflareToken:v})} onCopy={copy}/></Field>}
             <Field label="Owner Password"><SecretField key={'owner'+secretRevision} kind="owner" configured={config.hasOwnerToken} value={draft.ownerToken||''} onChange={v=>update({ownerToken:v})} onCopy={copy}/></Field></div>
+            {draft.provider==='cloudflare'&&<div className="section-heading"><div><h3>Cloudflare QUIC</h3><p>默认关闭，强制 HTTP/2 (TCP)。开启后优先 QUIC (UDP)，持续传输异常时自动回退 HTTP/2。保存并应用后生效。</p></div><Switch checked={draft.cloudflareQuicEnabled===true} onChange={(_e,d)=>update({cloudflareQuicEnabled:d.checked})}/></div>}
             <div className="address-actions"><span>当前 MCP 地址</span><Button icon={<ClipboardRegular/>} onClick={()=>copyUrl('local')}>复制本地地址</Button>
               {status?.provider!=='local'&&<Button icon={<ClipboardRegular/>} onClick={()=>copyUrl('public')}>复制公网地址</Button>}</div></section>}
           {settingsSection==='files'&&<section className="panel">
