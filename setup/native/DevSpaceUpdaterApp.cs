@@ -42,6 +42,8 @@ namespace DevSpacePortableUpdater
                     ["scheduledTaskRequired"] = false,
                     ["progressPolling"] = true,
                     ["validatedUiTermination"] = true,
+                    ["parentUiPidAdvisoryOnly"] = true,
+                    ["fullFallbackRequiresConsent"] = true,
                     ["transactionalPowerShellBackend"] = true,
                     ["structuredBackendErrors"] = true,
                     ["taskRepairBeforeRestart"] = true,
@@ -387,6 +389,21 @@ namespace DevSpacePortableUpdater
                 _progressTimer.Stop();
                 RenderProgressFile();
                 Dictionary<string, object> staged = ParseLastJsonObject(backend.Output);
+                if (GetBool(staged, "requiresFullConfirmation"))
+                {
+                    string reason = GetString(staged, "fallbackReason", "");
+                    if (MessageBox.Show(this, "差分更新未完成，可稍后重试（保留已校验块）。\r\n"+reason+"\r\n是否改用完整包 "+FormatBytes(GetLong(staged,"fullAssetSize",0))+"？",
+                        "确认完整下载", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                    {
+                        _summary.Text = "差分未完成；可重新下载，未修改程序";
+                        _detail.Text = reason;
+                        return;
+                    }
+                    _progressTimer.Start();
+                    backend = await RunPortableUpdaterAsync("Stage", new[] { "-ForceFull" }, 3900000, true);
+                    _progressTimer.Stop();
+                    staged = ParseLastJsonObject(backend.Output);
+                }
                 if (!GetBool(staged, "staged"))
                 {
                     _summary.Text = "没有需要安装的更新";
@@ -438,6 +455,7 @@ namespace DevSpacePortableUpdater
                 "--staging", _stagingPath,
                 "--parent-ui", _parentUiPid.ToString(),
                 "--source-updater-pid", Process.GetCurrentProcess().Id.ToString(),
+                "--source-updater-start", Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(),
             };
             Process.Start(new ProcessStartInfo
             {
@@ -462,10 +480,12 @@ namespace DevSpacePortableUpdater
                 _summary.Text = "独立更新控制器已接管 " + _currentVersion + " → " + target;
                 _detail.Text = "更新器运行于系统临时目录，不占用 Portable 根目录中的 Update.exe。";
                 AppendLog("等待主 Update.exe 退出……");
-                await WaitForProcessExitAsync(sourceUpdaterPid, 15000);
+                await WaitForProcessExitAsync(sourceUpdaterPid, GetOption(_options, "source-updater-start", ""), 15000);
 
-                AppendLog("正在关闭 DevSpace 控制中心……");
-                await CloseValidatedParentUiAsync(_parentUiPid);
+                // The parent PID is only historical metadata. It may be
+                // Electron, already exited, or reused. The backend enumerates
+                // exact installation-owned UI image paths with -UiPid 0.
+                AppendLog("由事务安装后端关闭当前安装的控制中心（不按历史 PID 结束进程）……");
 
                 string stagedUpdater = Path.Combine(staging, "portable-updater.ps1");
                 if (!File.Exists(stagedUpdater)) throw new InvalidOperationException("暂存目录缺少 portable-updater.ps1。");
@@ -487,6 +507,8 @@ namespace DevSpacePortableUpdater
                         || !CanAttemptFullFallbackAfterApplyFailure())
                         throw;
 
+                    if (MessageBox.Show(this, "增量安装失败，旧版本已回滚。是否明确同意完整包下载并安装？\r\n"+incrementalError.Message,
+                        "确认完整包兜底", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) throw;
                     AppendLog("增量安装失败，但旧版本已完成事务回滚。开始一次完整包安装兜底：" + incrementalError.Message);
                     _summary.Text = "增量安装失败，正在切换完整包兜底";
                     _detail.Text = "旧版本已经恢复；完整包只重试一次，不会循环安装。";
@@ -571,31 +593,7 @@ namespace DevSpacePortableUpdater
                 throw new InvalidOperationException("staging 元数据不存在。");
         }
 
-        private async Task CloseValidatedParentUiAsync(int pid)
-        {
-            if (pid <= 0) return;
-            await Task.Run(() =>
-            {
-                Process process;
-                try { process = Process.GetProcessById(pid); }
-                catch { return; }
-                using (process)
-                {
-                    string expected = Path.GetFullPath(Path.Combine(_root, "DevSpace-Portable.exe"));
-                    string actual;
-                    try { actual = Path.GetFullPath(process.MainModule.FileName); }
-                    catch (Exception ex) { throw new InvalidOperationException("无法验证 DevSpace 控制中心 PID，拒绝结束未知进程。", ex); }
-                    if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("parent-ui PID 已被其他程序复用，拒绝结束未知进程。");
-                    try { process.CloseMainWindow(); } catch { }
-                    if (process.WaitForExit(3500)) return;
-                    process.Kill();
-                    if (!process.WaitForExit(7000)) throw new InvalidOperationException("DevSpace 控制中心没有在更新前退出。");
-                }
-            });
-        }
-
-        private static Task WaitForProcessExitAsync(int pid, int timeoutMs)
+        private static Task WaitForProcessExitAsync(int pid, string expectedStart, int timeoutMs)
         {
             if (pid <= 0) return Task.FromResult(0);
             return Task.Run(() =>
@@ -604,6 +602,8 @@ namespace DevSpacePortableUpdater
                 {
                     using (Process process = Process.GetProcessById(pid))
                     {
+                        if (process.HasExited) return;
+                        if (!string.IsNullOrWhiteSpace(expectedStart) && process.StartTime.ToUniversalTime().Ticks.ToString() != expectedStart) return;
                         if (!process.WaitForExit(timeoutMs))
                             throw new InvalidOperationException("原 Update.exe 没有按时退出，安装未开始。");
                     }

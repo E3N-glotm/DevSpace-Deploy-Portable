@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1
+
+- Fix Electron/native updater handoff; avoid terminating processes by stale parent PID.
+- Adaptive low-speed Range probe, verified block cache, reusable staging, explicit full-download approval, standalone updater repair asset.
+- See [1.2.1 release notes](docs/releases/HOTFIX-1.2.1.md).
+
 ## 1.2.0（正式版）
 
 - 累计整合 dev1–dev9：MCP 大响应与断线恢复、并发负载治理、多网卡 SSH 与 Agent 自动恢复、Cloudflare HTTP/2 默认策略、OAuth 生命周期及 Open WebUI 配套补丁。

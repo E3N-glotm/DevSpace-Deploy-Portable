@@ -145,7 +145,8 @@ function startRangeServer(asset) {
   });
 }
 
-const temporary = mkdtempSync(join(os.tmpdir(), "devspace-blockmap-test-"));
+mkdirSync(join(root,".test-cache"),{recursive:true});
+const temporary = mkdtempSync(join(root,".test-cache", "devspace-blockmap-test-"));
 const base = join(temporary, "base");
 const target = join(temporary, "target");
 const payload = join(temporary, "payload");
@@ -202,7 +203,7 @@ try {
   const selfTest = spawnSync(node, [updater, "self-test"], { cwd: root, encoding: "utf8", windowsHide: true });
   assert.equal(selfTest.status, 0, selfTest.stderr || selfTest.stdout);
   const selfTestReport = JSON.parse(selfTest.stdout.trim());
-  assert.equal(selfTestReport.probeBytes, oneMiB);
+  assert.equal(selfTestReport.probeBytes, 64*1024);
   assert.equal(selfTestReport.headerRangeSegmentBytes, oneMiB);
   assert.equal(selfTestReport.rangeGroupLimitBytes, 4 * oneMiB);
   assert.deepEqual(selfTestReport.priorityTiers, ["mirror", "proxy", "direct"]);
@@ -261,6 +262,7 @@ try {
   const flakyResult = JSON.parse(flaky.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1));
   assert.equal(flakyResult.success, true);
   assert.ok(flakyResult.rangeCandidateRefreshes >= 1, "transient Range failure should trigger a route re-probe");
+  assert.ok(flakyResult.resumedChunks>0 && flakyResult.downloadedBytes===0,"verified blocks must be reused after restarting the stage");
 
   rmSync(payload, { recursive: true, force: true });
   const badHeader = await runProcess(node, [
@@ -339,7 +341,8 @@ try {
     blockPackV2: true,
     localChunkReuse: true,
     missingChunkRangeDownload: true,
-    oneMiBRangeProbe: true,
+    adaptive64KiBRangeProbe: true,
+    verifiedChunkResume: true,
     mirrorProxyDirectPriority: true,
     segmentedBlockmapHeader: true,
     rangeFailureReprobe: true,

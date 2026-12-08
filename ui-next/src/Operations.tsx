@@ -891,7 +891,14 @@ export function UpdatesPage({quickCheck=false,onQuickCheckConsumed}: {
     setRunning('stage');setError('');setProgress(null);setStagedPath('');
     startedAt.current=Date.now();setElapsed(0);
     try{
-      const prepared=await window.devspace.admin('update-stage',{});
+      let prepared=await window.devspace.admin('update-stage',{});
+      if(prepared?.requiresFullConfirmation){
+        const reason=String(prepared.fallbackReason||'');
+        if(!window.confirm('差分更新未完成，可重试并复用已校验数据块。\n'+reason+'\n是否改用完整包（'+Math.ceil(Number(prepared.fullAssetSize||0)/1048576)+' MiB）？')){
+          setError('差分更新未完成，未下载完整包：'+reason);return;
+        }
+        prepared=await window.devspace.admin('update-stage-force-full',{});
+      }
       if(typeof prepared?.stagingPath==='string'&&prepared.stagingPath){
         setStagedPath(prepared.stagingPath);
         setProgress({phase:'staged',title:'更新已准备就绪',description:'已完成下载和完整性校验',

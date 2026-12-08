@@ -58,7 +58,8 @@ function samePhysicalFile(left, right) {
 }
 
 function createFixture({ failFirstStart = false, badTargetManifest = false, failStop = false, isolatedRuntimeNode = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "devspace-updater-apply-"));
+  mkdirSync(join(SOURCE_ROOT,".test-cache"),{recursive:true});
+  const root = mkdtempSync(join(SOURCE_ROOT,".test-cache", "devspace-updater-apply-"));
   const state = join(root, "data", "state");
   const config = join(root, "data", "config");
   const setup = join(root, "setup");

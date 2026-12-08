@@ -48,7 +48,8 @@ test('Electron update progress IPC exposes only the fixed state directory',()=>{
   assert.match(main,/register\('getUpdateState', since => readUpdateState\(ROOT, since\)\)/);
   assert.match(main,/register\('startUpdateInstaller', stagingPath => operation/);
   assert.match(main,/\.update-staging/);
-  assert.match(main,/spawn\(exe,\['--resume-staged',stage,'--parent-ui'/);
+  assert.match(main,/spawn\(exe,\['--resume-staged',stage\]/);
+  assert.doesNotMatch(main,/spawn\(exe,\['--resume-staged',stage,'--parent-ui'/);
   assert.match(preload,/getUpdateState: since => invoke\('getUpdateState', since\)/);
   assert.match(preload,/startUpdateInstaller: staging => invoke\('startUpdateInstaller', staging\)/);
   assert.match(ui,/window\.devspace\.getUpdateState/);

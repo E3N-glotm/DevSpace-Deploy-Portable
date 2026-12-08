@@ -1717,7 +1717,7 @@ function Stage-IncrementalUpdate([object]$Latest, [object]$Incremental) {
         }
     } catch {
         Write-UpdateLog "Incremental staging failed: $($_.Exception.Message)"
-        Write-UpdateProgress -Phase "fallback" -Message "Incremental staging failed; preparing full-package fallback: $($_.Exception.Message)"
+        Write-UpdateProgress -Phase "fallback" -Message "Incremental staging failed; full package requires confirmation if no compatible path remains: $($_.Exception.Message)"
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
         throw
     }
@@ -1851,10 +1851,38 @@ function Stage-IncrementalChainUpdate([object]$Latest, [object]$Plan) {
         }
     } catch {
         Write-UpdateLog "Incremental chain staging failed: $($_.Exception.Message)"
-        Write-UpdateProgress -Phase "fallback" -Message "Incremental chain failed; preparing full-package fallback: $($_.Exception.Message)"
+        Write-UpdateProgress -Phase "fallback" -Message "Incremental chain failed; full package requires confirmation if no compatible path remains: $($_.Exception.Message)"
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
         throw
     }
+}
+
+function Find-VerifiedBlockmapStage([object]$Latest,[object]$Blockmap) {
+    if (!(Test-Path -LiteralPath $UpdateRoot)) { return $null }
+    foreach ($candidate in @(Get-ChildItem -LiteralPath $UpdateRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+        if ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $stage=$candidate.FullName
+        try {
+            $info=Get-Content -LiteralPath (Join-Path $stage 'stage-info.json') -Raw | ConvertFrom-Json
+            if ($info.currentVersion -ne $CurrentVersion -or $info.targetVersion -ne $Latest.version -or
+                $info.updateMode -ne 'blockmap' -or $info.payloadMode -ne 'changed-files' -or
+                $info.blockmapSha256 -ne $Blockmap.manifest.sha256 -or $info.blockmapHeaderSha256 -ne $Blockmap.manifest.headerSha256) { continue }
+            $payload=[IO.Path]::GetFullPath([string]$info.payloadRoot)
+            if (!$payload.StartsWith($stage+'\',[StringComparison]::OrdinalIgnoreCase)) { continue }
+            # Revalidate using the currently installed, trusted verifier.
+            # Do not run an unverified executable or script from a stale stage.
+            $helper=Join-Path $Root 'setup\blockmap-updater.cjs'
+            $node=Join-Path $Root 'runtime\node\node.exe'
+            $output=& $node $helper 'verify-plan' '--root' $Root '--payload' $payload '--plan-file' (Join-Path $stage 'blockmap-plan.json') '--plan-sha256' ([string]$info.planSha256) 2>&1|Out-String
+            if($LASTEXITCODE -ne 0){continue}
+            foreach($file in @('portable-updater.ps1','blockmap-updater.cjs','blockmap-plan.cjs')){
+                Copy-Item -LiteralPath (Join-Path $Root ('setup\'+$file)) -Destination (Join-Path $stage $file) -Force
+            }
+            Write-UpdateLog "Reused previously verified staged update: $stage"
+            return [pscustomobject]@{currentVersion=$CurrentVersion;latestVersion=$Latest.version;updateAvailable=$true;staged=$true;updateMode='blockmap';stagingPath=$stage;downloadedBytes=0;reusedStaging=$true}
+        }catch{Write-UpdateLog "Existing stage not reusable: $($candidate.Name): $($_.Exception.Message)"}
+    }
+    return $null
 }
 
 function Stage-Update {
@@ -1890,6 +1918,8 @@ function Stage-Update {
         $blockmap = Get-BlockmapCandidate $latest
         if ($blockmap) {
             try {
+                $resumed = Find-VerifiedBlockmapStage $latest $blockmap
+                if ($resumed) { return $resumed }
                 return Stage-BlockmapUpdate $latest $blockmap
             } catch {
                 $blockmapFailure = $_.Exception.Message
@@ -1906,8 +1936,8 @@ function Stage-Update {
     catch {
         $reason = $_.Exception.Message
         if ($blockmapFailure) { $reason = "Blockmap: $blockmapFailure Legacy incremental: $reason" }
-        Write-UpdateLog "Incremental release metadata cannot be used; automatically falling back to the full package: $reason"
-        return Stage-FullUpdate $latest $reason
+        Write-UpdateLog "Incremental release metadata cannot be used; full package requires confirmation: $reason"
+        return New-FullConfirmation $latest $reason
     }
     if ($plan) {
         try {
@@ -1919,13 +1949,19 @@ function Stage-Update {
         } catch {
             $reason = $_.Exception.Message
             if ($blockmapFailure) { $reason = "Blockmap: $blockmapFailure Legacy incremental: $reason" }
-            Write-UpdateLog "Incremental update cannot be used; automatically falling back to the full package: $reason"
-            return Stage-FullUpdate $latest $reason
+            Write-UpdateLog "Incremental update cannot be used; full package requires confirmation: $reason"
+            return New-FullConfirmation $latest $reason
         }
     }
     $reason = "No incremental package matches installed version $CurrentVersion."
     if ($blockmapFailure) { $reason = "Blockmap: $blockmapFailure $reason" }
-    return Stage-FullUpdate $latest $reason
+    return New-FullConfirmation $latest $reason
+}
+
+function New-FullConfirmation([object]$Latest,[string]$Reason) {
+    Write-UpdateLog "Full download requires explicit confirmation: $Reason"
+    Write-UpdateProgress -Phase "error" -Message "Differential update unavailable; full download requires confirmation. $Reason"
+    return [pscustomobject]@{currentVersion=$CurrentVersion;latestVersion=$Latest.version;updateAvailable=$true;staged=$false;requiresFullConfirmation=$true;fallbackReason=$Reason;fullAssetSize=[int64]$Latest.manifest.asset.size}
 }
 
 function Invoke-Manager([string]$Command, [switch]$IgnoreFailure) {
@@ -2537,7 +2573,7 @@ try {
     switch ($Action) {
         "Check" { Write-JsonResult (Get-UpdateStatus) }
         "Stage" { Write-JsonResult (Invoke-WithStageMutex { Stage-Update }) }
-        "Apply" { Write-JsonResult (Apply-StagedUpdate) }
+        "Apply" { Write-JsonResult (Invoke-WithStageMutex { Apply-StagedUpdate }) }
         "SelfTestLongPath" { Write-JsonResult (Test-LongPathZipExtraction) }
     }
 } catch {

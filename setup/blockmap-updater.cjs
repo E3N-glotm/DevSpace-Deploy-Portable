@@ -19,12 +19,12 @@ const DEFAULT_MIRRORS = [
 ];
 const PERSISTENT_ROOTS = new Set(["data", "logs", "reports"]);
 const ALLOWED_PERSISTENT_PREFIXES = ["data/plugins/installed/codex-runtime-bridge/"];
-const PROBE_SIZE = 1024 * 1024;
-const PROBE_TIMEOUT_SECONDS = 12;
+const PROBE_SIZE = 64 * 1024;
+const PROBE_TIMEOUT_SECONDS = 20;
 const HEADER_RANGE_SEGMENT_SIZE = 1024 * 1024;
 const RANGE_GROUP_LIMIT = 4 * 1024 * 1024;
 const RANGE_MIN_TIMEOUT_SECONDS = 30;
-const RANGE_MAX_TIMEOUT_SECONDS = 180;
+const RANGE_MAX_TIMEOUT_SECONDS = 1200;
 
 function fail(message) {
   const error = new Error(message);
@@ -326,7 +326,7 @@ function rangeCurlArgs(candidate, start, end, output, timeoutSeconds, writeOut =
     "--show-error",
     "--location",
     "--fail",
-    "--connect-timeout", "4",
+    "--connect-timeout", "12",
     "--max-time", String(timeoutSeconds),
     "--range", `${start}-${end}`,
     "--max-filesize", String(expectedBytes),
@@ -339,14 +339,14 @@ function rangeCurlArgs(candidate, start, end, output, timeoutSeconds, writeOut =
   return args;
 }
 
-async function probeCandidate(curl, candidate, temporaryRoot, sampleBytes) {
+async function probeCandidate(curl, candidate, temporaryRoot, sampleBytes, timeout = PROBE_TIMEOUT_SECONDS) {
   const file = path.join(temporaryRoot, `probe-${crypto.randomUUID()}.bin`);
   const expectedBytes = sampleBytes;
   const started = Date.now();
   try {
     const result = await runCurl(
       curl,
-      rangeCurlArgs(candidate, 0, expectedBytes - 1, file, PROBE_TIMEOUT_SECONDS, "%{http_code}|%{time_starttransfer}|%{time_total}|%{speed_download}|%{size_download}"),
+      rangeCurlArgs(candidate, 0, expectedBytes - 1, file, timeout, "%{http_code}|%{time_starttransfer}|%{time_total}|%{speed_download}|%{size_download}"),
       { env: curlEnvironment() },
     );
     const elapsedMs = Date.now() - started;
@@ -382,10 +382,15 @@ async function selectRangeCandidates(curl, assetUrl, assetSize, args, temporaryR
   for (let tierIndex = minimumTierIndex; tierIndex < tiers.length; tierIndex += 1) {
     const tier = tiers[tierIndex];
     progress("probing", `测速更新线路：镜像站 → 代理 → 官方直连；当前 ${tier.label}`, { transport: `probe:${tier.name}` });
-    const probes = await Promise.all(tier.candidates.map((candidate) => probeCandidate(curl, candidate, temporaryRoot, sampleBytes)));
+    const probes = await Promise.all(tier.candidates.map(async candidate => {
+      const initial=await probeCandidate(curl,candidate,temporaryRoot,sampleBytes);
+      if(initial.ok)return initial;
+      if(sampleBytes<=16384)return initial;
+      return probeCandidate(curl,candidate,temporaryRoot,Math.min(sampleBytes,16384),45);
+    }));
     for (const probe of probes) {
       if (probe.ok) {
-        log(`probe PASS tier=${tier.name} source=${probe.source} proxied=${Boolean(probe.proxy)} bytes=${sampleBytes} total=${Number(probe.total).toFixed(3)}s speed=${Math.round(Number(probe.speed || 0))}B/s`);
+        log(`probe PASS tier=${tier.name} source=${probe.source} proxied=${Boolean(probe.proxy)} bytes=${probe.probeData.length} total=${Number(probe.total).toFixed(3)}s speed=${Math.round(Number(probe.speed || 0))}B/s`);
       } else {
         const error = String(probe.error || "range probe failed").replace(/[\r\n]+/g, " ").slice(0, 500);
         log(`probe FAIL tier=${tier.name} source=${probe.source} proxied=${Boolean(probe.proxy)} bytes=${sampleBytes} error=${error}`);
@@ -403,7 +408,7 @@ async function selectRangeCandidates(curl, assetUrl, assetSize, args, temporaryR
 
 function rangeTimeoutSeconds(candidate, expectedBytes) {
   const measured = Number(candidate.speed || 0);
-  const conservativeSpeed = measured > 0 ? Math.max(32 * 1024, measured * 0.5) : 128 * 1024;
+  const conservativeSpeed = measured > 0 ? Math.max(1024, measured * 0.5) : 128 * 1024;
   const estimated = Math.ceil(expectedBytes / conservativeSpeed) + 15;
   return Math.max(RANGE_MIN_TIMEOUT_SECONDS, Math.min(RANGE_MAX_TIMEOUT_SECONDS, estimated));
 }
@@ -688,7 +693,7 @@ function missingChunks(header, files, reusable) {
   return [...missing.values()].sort((left, right) => left.offset - right.offset);
 }
 
-function groupChunks(chunks, coalesce = false) {
+function groupChunks(chunks, coalesce = false, maxGroupBytes=RANGE_GROUP_LIMIT) {
   const groups = [];
   let current = null;
   let gaps = 0;
@@ -700,7 +705,7 @@ function groupChunks(chunks, coalesce = false) {
       && chunk.offset >= current.end
       && chunk.offset - current.end <= (coalesce ? 32 * 1024 : 0)
       && gaps + chunk.offset - current.end <= gapBudget
-      && end - current.start <= RANGE_GROUP_LIMIT
+      && end - current.start <= maxGroupBytes
     ) {
       gaps += chunk.offset - current.end;
       current.chunks.push(chunk);
@@ -715,7 +720,7 @@ function groupChunks(chunks, coalesce = false) {
 
 async function downloadMissingChunks(curl, routeState, header, dataOffset, chunks, cacheRoot, temporaryRoot, progress, reusedBytes, targetBytes) {
   mkdirp(cacheRoot);
-  const groups = groupChunks(chunks, routeState.changedOnly);
+  const groups = groupChunks(chunks, routeState.changedOnly, Math.min(RANGE_GROUP_LIMIT, Math.max(256*1024, Math.floor(Number(routeState.candidates[0].speed||0)*20))));
   const totalCompressedBytes = groups.reduce((sum, group) => sum + group.end - group.start, 0);
   let downloadedBytes = 0;
   const started = Date.now();
@@ -743,6 +748,14 @@ async function downloadMissingChunks(curl, routeState, header, dataOffset, chunk
       if (raw.length !== chunk.size) fail(`chunk size mismatch after decompression: ${chunk.hash}`);
       if (sha256Buffer(raw) !== chunk.hash) fail(`chunk SHA-256 mismatch after Range download: ${chunk.hash}`);
       fs.writeFileSync(path.join(cacheRoot, chunk.hash), raw);
+      if(routeState.persistentCacheBytes+raw.length<=512*1024*1024){
+        const dest=path.join(routeState.persistentCache,chunk.hash);
+        const tmp=dest+"."+crypto.randomUUID()+".part";
+        try{
+          fs.writeFileSync(tmp,raw,{flag:"wx"});
+          if(!fs.existsSync(dest)){fs.renameSync(tmp,dest);routeState.persistentCacheBytes+=raw.length;}
+        }catch{}finally{fs.rmSync(tmp,{force:true});}
+      }
     }
     downloadedBytes += packed.length;
     fs.rmSync(rangeFile, { force: true });
@@ -850,6 +863,16 @@ async function stage(args) {
   const curl = resolveCurl(root, args.curl);
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-blockmap-"));
   const cacheRoot = path.join(temporaryRoot, "chunks");
+  const persistentCache=path.join(root,"data","state","blockmap-chunks-v1");
+  mkdirp(cacheRoot);
+  mkdirp(persistentCache);
+  if(fs.lstatSync(persistentCache).isSymbolicLink())fail("Blockmap cache must not be a reparse point");
+  const cacheEntries=fs.readdirSync(persistentCache,{withFileTypes:true}).filter(e=>e.isFile()&&/^[0-9a-f]{64}$/.test(e.name)).map(e=>({name:e.name,...fs.statSync(path.join(persistentCache,e.name))})).sort((a,b)=>a.mtimeMs-b.mtimeMs);
+  let cacheBytes=cacheEntries.reduce((n,e)=>n+e.size,0);
+  for(const e of cacheEntries){
+    if(cacheBytes<=512*1024*1024&&Date.now()-e.mtimeMs<7*86400000)continue;
+    try{fs.unlinkSync(path.join(persistentCache,e.name));cacheBytes-=e.size;}catch{}
+  }
   const startedAt = Date.now();
   try {
     const selected = await selectRangeCandidates(curl, assetUrl, assetSize, args, temporaryRoot, progress, log, 0);
@@ -867,6 +890,8 @@ async function stage(args) {
       refreshes: 0,
       sameTierReprobeUsed: false,
       changedOnly,
+      persistentCache,
+      persistentCacheBytes:cacheBytes,
     };
     log(`route selected elapsed=${Date.now() - startedAt}ms`);
     progress("blockmap-header", "正在读取并校验差分索引", { bytesTotal: headerSize });
@@ -885,7 +910,18 @@ async function stage(args) {
       : analyzeLocalReuse(root, validated.files, progress);
     const materializedFiles = changedOnly ? reuse.changed : validated.files;
     const materializedBytes = materializedFiles.reduce((sum, item) => sum + item.size, 0);
-    const missing = missingChunks(header, materializedFiles, reuse.reusable);
+    const allMissing = missingChunks(header, materializedFiles, reuse.reusable);
+    let resumedChunks=0;
+    const missing=allMissing.filter(chunk=>{
+      try{
+        const file=path.join(persistentCache,chunk.hash),st=fs.lstatSync(file);
+        if(!st.isFile()||st.isSymbolicLink()||st.size!==chunk.size)return true;
+        const raw=fs.readFileSync(file);
+        if(sha256Buffer(raw)!==chunk.hash){fs.rmSync(file,{force:true});return true;}
+        fs.writeFileSync(path.join(cacheRoot,chunk.hash),raw);resumedChunks++;return false;
+      }catch{return true;}
+    });
+    log("verified persistent cache reused chunks="+resumedChunks);
     const uniqueTargetChunks = new Set(validated.files.flatMap((file) => file.blocks.map((block) => block.hash))).size;
     const reusableRawBytes = validated.files.reduce((sum, file) => sum + file.blocks.reduce((n, b) => n + (reuse.reusable.has(b.hash) ? b.size : 0), 0), 0);
     log(`analysis complete files=${validated.files.length} changed=${materializedFiles.length} scannedBytes=${reuse.scannedBytes ?? validated.totalBytes} cacheHits=${reuse.cacheHits || 0} elapsed=${Date.now() - analysisAt}ms`);
@@ -965,6 +1001,7 @@ async function stage(args) {
       targetBytes: validated.totalBytes,
       uniqueTargetChunks,
       missingUniqueChunks: missing.length,
+      resumedChunks,
       downloadedBytes: download.downloadedBytes,
       compressedMissingBytes: download.totalCompressedBytes,
       reusedBytes: reusableRawBytes,

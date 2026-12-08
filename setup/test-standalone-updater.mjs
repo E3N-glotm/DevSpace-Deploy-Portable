@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -24,8 +24,8 @@ assert.match(mainSource, /_notifyIcon\.Icon = Icon \?\? SystemIcons\.Application
 assert.match(updaterSource, /Icon = BrandIconFactory\.Create\(64\)/);
 assert.match(updaterSource, /--apply-helper/);
 assert.match(updaterSource, /Path\.GetTempPath\(\), "DevSpacePortableUpdater"/);
-assert.match(updaterSource, /CloseValidatedParentUiAsync/);
-assert.match(updaterSource, /parent-ui PID 已被其他程序复用/);
+assert.doesNotMatch(updaterSource, /CloseValidatedParentUiAsync/);
+assert.match(updaterSource, /parentUiPidAdvisoryOnly/);
 assert.match(updaterSource, /_handoffToApply = true/);
 assert.match(updaterSource, /_busy && !_handoffToApply && !_allowBusyClose/);
 assert.match(updaterSource, /_allowBusyClose = true/);
@@ -72,7 +72,8 @@ assert.match(updaterSource, /Update\.exe 启动失败/);
 assert.match(updaterSource, /backslashes \* 2 \+ 1/);
 assert.match(updaterSource, /backslashes \* 2\)/);
 
-const temporary = mkdtempSync(join(tmpdir(), "devspace-updater-selftest-"));
+mkdirSync(join(root,".test-cache"),{recursive:true});
+const temporary = mkdtempSync(join(root, ".test-cache", "devspace-updater-selftest-"));
 try {
   const reportFile = join(temporary, "report.json");
   const result = spawnSync(updaterExe, ["--self-test", reportFile], {
@@ -88,6 +89,8 @@ try {
   assert.equal(report.scheduledTaskRequired, false);
   assert.equal(report.progressPolling, true);
   assert.equal(report.validatedUiTermination, true);
+  assert.equal(report.parentUiPidAdvisoryOnly,true);
+  assert.equal(report.fullFallbackRequiresConsent,true);
   assert.equal(report.transactionalPowerShellBackend, true);
   assert.equal(report.structuredBackendErrors, true);
   assert.equal(report.taskRepairBeforeRestart, true);

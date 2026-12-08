@@ -58,7 +58,7 @@ const ADMIN_WRITE = new Set([
   'repair-stale-proxy','restore-proxy-repair',
   'start-local','stop-local','restart-local','start-tunnel','stop-tunnel',
   'restart-tunnel','enable','disable','uninstall-tasks','install-tasks',
-  'update-stage','update-launch',
+  'update-stage','update-stage-force-full','update-launch',
 ]);
 const ADMIN_DESTRUCTIVE = new Set([
   'remote-agent-revoke','remote-agent-delete','plugin-uninstall',
@@ -430,7 +430,7 @@ function installHandlers() {
     const exe = path.join(ROOT,'Update.exe');
     if (!fs.existsSync(exe)) throw new Error('独立更新程序缺失，请重新安装完整发行版。');
     await new Promise((resolve,reject) => {
-      const child = spawn(exe,['--resume-staged',stage,'--parent-ui',String(process.pid)],{
+      const child = spawn(exe,['--resume-staged',stage],{
         cwd:ROOT,windowsHide:false,detached:true,stdio:'ignore',
       });
       child.once('error',reject);
@@ -573,7 +573,7 @@ function installHandlers() {
     }
     const exec = async () => {
       const response = await runManager(action, payload,
-        action === 'update-stage' ? 4_200_000 : ['remote-ssh-recover','remote-ssh-tunnel-start','remote-ssh-switch-network'].includes(action) ? 420_000 : ADMIN_WRITE.has(action) ? 180_000 : 60_000);
+        ['update-stage','update-stage-force-full'].includes(action) ? 4_200_000 : ['remote-ssh-recover','remote-ssh-tunnel-start','remote-ssh-switch-network'].includes(action) ? 420_000 : ADMIN_WRITE.has(action) ? 180_000 : 60_000);
       if (action === 'oauth-client-create' || action === 'oauth-client-rotate-secret') {
         // Newly issued secrets are visible only once; copy in Main and never
         // serialize the plaintext into React state or renderer DevTools.
