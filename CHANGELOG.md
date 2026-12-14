@@ -4,6 +4,7 @@
 
 - Return a scoped, paged receipt when an inline media response would exceed the media budget. Small attachments stay inline.
 - Release pending MCP admission and readiness waits when a peer disconnects before execution. Preserve existing OAuth denial responses and operation ownership.
+- Refresh the six affected production dependency pins and verify the resolved and packaged runtime against the npm security audit.
 - See [1.2.2 release notes](docs/releases/HOTFIX-1.2.2.md).
 
 ## 1.2.1
