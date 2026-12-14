@@ -1,6 +1,6 @@
 {
   "formatVersion": 2,
-  "release": "DevSpacePortable-Windows-x64-1.2.1",
+  "release": "DevSpacePortable-Windows-x64-1.2.2",
   "builtAt": "2026-12-08T10:41:51+08:00",
   "platform": "win32-x64",
   "releaseMetadata": {
@@ -35,15 +35,17 @@
     "durableDynamicClientCredentials": true,
     "scopedLegacyLocalOAuthMigration": true,
     "webUiCompanionRecoveryV2": true,
-    "stablePromotionBase": "1.2.0",
+    "stablePromotionBase": "1.2.1",
     "updaterParentPidAdvisory": true,
     "explicitFullDownloadConsent": true,
     "verifiedChunkResume": true,
     "lowSpeedRangeProbe": true,
     "verifiedStagingReuse": true,
-    "updaterRepairAsset": true
+    "updaterRepairAsset": true,
+    "nativeAttachmentReceiptFirst": true,
+    "mcpPeerLifecycleCleanup": true
   },
-  "displayVersion": "1.2.1",
+  "displayVersion": "1.2.2 dev1",
   "runtime": {
     "node": "24.18.1",
     "gitForWindows": "2.51.2.windows.1",
@@ -51,7 +53,7 @@
     "ngrok": "3.39.10",
     "cloudflared": "2026.12.0",
     "devspace": "1.0.7",
-    "devspacePortable": "1.2.1"
+    "devspacePortable": "1.2.2"
   },
   "tunnelProviders": {
     "default": "ngrok",
@@ -957,5 +959,10 @@
     "defaultBindHost": "127.0.0.1",
     "defaultPort": 7676,
     "quickTunnelAllowed": false
+  },
+  "development": {
+    "channel": "dev",
+    "iteration": 1,
+    "label": "dev1"
   }
 }

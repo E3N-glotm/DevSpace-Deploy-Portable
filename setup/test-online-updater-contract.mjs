@@ -92,7 +92,9 @@ assert.match(updater, /GitHub incremental release graph request page/);
 assert.match(updater, /byte-minimal path/);
 assert.match(updater, /Staged incremental chain is discontinuous/);
 assert.match(updater, /Incremental step did not produce expected Portable version/);
-assert.match(updater, /automatically falling back to the full package/);
+assert.doesNotMatch(updater, /automatically falling back to the full package/);
+assert.match(updater, /function New-FullConfirmation/);
+assert.match(updater, /staged=\$false;requiresFullConfirmation=\$true/);
 assert.match(updater, /\[switch\]\$ForceFull/);
 assert.match(updater, /Forced full-package fallback after a previous differential\/incremental apply failure/);
 assert.match(updater, /acceptedBaseDrift/);
@@ -140,7 +142,7 @@ assert.match(rescueBuilder, /PERSISTENT_ROOTS = \("data", "logs", "reports"\)/);
 assert.match(rescueBuilder, /Direct-extract rescue overlay is not safe/);
 assert.match(blockmapUpdater, /DSPBLK2\\n/);
 assert.match(blockmapUpdater, /--range/);
-assert.match(blockmapUpdater, /PROBE_SIZE = 1024 \* 1024/);
+assert.match(blockmapUpdater, /PROBE_SIZE = 64 \* 1024/);
 assert.match(blockmapUpdater, /HEADER_RANGE_SEGMENT_SIZE = 1024 \* 1024/);
 assert.match(blockmapUpdater, /RANGE_GROUP_LIMIT = 4 \* 1024 \* 1024/);
 assert.match(blockmapUpdater, /Promise\.all\(tier\.candidates\.map/);
@@ -218,6 +220,12 @@ if (process.platform === "win32") {
     windowsHide: true,
   });
   assert.equal(mutexTest.status, 0, mutexTest.stderr || mutexTest.stdout || "Stage mutex runtime test failed");
+  const consentTest = spawnSync(powershell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    join(root, "setup", "test-updater-full-consent.ps1")], {
+    cwd: root, encoding: "utf8", windowsHide: true, timeout: 30_000,
+  });
+  assert.equal(consentTest.status, 0, consentTest.stderr || consentTest.stdout ||
+    consentTest.error?.message || "Full download consent runtime test failed");
 }
 
 console.log(JSON.stringify({
@@ -243,7 +251,7 @@ console.log(JSON.stringify({
   incrementalFirst: true,
   blockmapDifferentialFirst: true,
   parallelRangeSourceProbe: true,
-  blockmapOneMiBProbe: true,
+  blockmap64KiBProbe: true,
   blockmapMirrorProxyDirectPriority: true,
   blockmapSegmentedHeaderDownload: true,
   blockmapRangeReprobeAndFailover: true,
@@ -255,7 +263,8 @@ console.log(JSON.stringify({
   reconstructedFileSha256Verification: true,
   historicalReleaseIncrementalGraph: true,
   transactionalIncrementalChain: true,
-  automaticFullFallback: true,
+  fullFallbackRequiresExplicitConsent: true,
+  fullFallbackConsentRuntime: process.platform === "win32",
   forcedFullFallbackAfterApplyFailure: true,
   changedFileFullReplacementDriftTolerance: true,
   deletionDriftProtection: true,

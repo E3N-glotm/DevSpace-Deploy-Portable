@@ -57,6 +57,8 @@ function Invoke-NativeChecked {
 }
 
 Invoke-NativeChecked -FilePath $Node -ArgumentList @("scripts\verify-source-tree.mjs") -FailureMessage "Source-tree verification failed."
+$env:DEVSPACE_EXPECT_NATIVE_BUDGET = "1"
+Invoke-NativeChecked -FilePath $Node -ArgumentList @("--test", "setup/test-media-receipt-isolated.mjs", "setup/test-mcp-http-lifecycle.mjs") -FailureMessage "MCP media delivery and request lifecycle regressions failed."
 Invoke-NativeChecked -FilePath $Node -ArgumentList @("setup\test-card-host-interactions.mjs") -FailureMessage "Card Host bridge regression failed."
 Invoke-NativeChecked -FilePath $Node -ArgumentList @("setup\test-dev3-local-onboarding.mjs") -FailureMessage "Dev3 local-only setup/secret retention regression failed."
 Invoke-NativeChecked -FilePath $Node -ArgumentList @("setup\test-dev3-local-live.mjs") -FailureMessage "Dev3 isolated local OAuth/MCP integration test failed."
@@ -85,6 +87,7 @@ if (-not $SkipInstall) {
 }
 
 Invoke-NativeChecked -FilePath $Node -ArgumentList @("setup\harden-nested-dependencies.mjs") -FailureMessage "Dependency hardening failed."
+Invoke-NativeChecked -FilePath $Node -ArgumentList @("setup\test-native-attachment-wire-receipt.mjs") -FailureMessage "MCP native attachment loopback regression failed."
 
 if (-not $SkipNativeBuild) {
     Invoke-NativeChecked -FilePath $Node -ArgumentList @("setup\build-native-ui.cjs") -FailureMessage "Native UI build failed."

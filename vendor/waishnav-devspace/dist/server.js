@@ -10,8 +10,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAgentRuntime } from "./agent-runtime.js";
 import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
-import { ToolResultJournal,ReplayPool,toolDeliveryScope,deliveryOwner,compactToolResult,wireBytes,WIRE_BYTES } from "./transport-reliability.js";
+import { ToolResultJournal,ReplayPool,toolDeliveryScope,deliveryOwner,compactToolResult,compactNativeAttachmentResult,nativeAttachmentBudget,wireBytes,WIRE_BYTES } from "./transport-reliability.js";
 import { LoadGovernor,DbReadiness,writeHealth } from "./load-governor.js";
+import { watchMcpPeer, awaitMcpAuthorization, acquireMcpAdmission, isExpectedMcpPeerClose, maySendMcpResponse, closeUnregisteredMcpTransport } from "./mcp-http-lifecycle.js";
 import { configureInteractiveDatabase,databasePath } from "./db/client.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
@@ -1661,7 +1662,9 @@ function workspaceAppResourceResult(config, resourceUri = workspaceAppUri(config
 const INLINE_PREVIEW_MAX_FILES = 4;
 const INLINE_PREVIEW_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const INLINE_PREVIEW_MAX_TOTAL_BYTES = 6 * 1024 * 1024;
-const NATIVE_ATTACHMENT_MAX_BYTES = 32 * 1024 * 1024;
+// Whole-file read/archive ceiling. Actual native delivery is separately
+// budgeted against the JSON-RPC + SSE envelope by transport-reliability.
+const NATIVE_ATTACHMENT_ARCHIVE_MAX_BYTES = 32 * 1024 * 1024;
 const PREVIEW_MIME_TYPES = new Map([
     [".png", "image/png"],
     [".jpg", "image/jpeg"],
@@ -1753,8 +1756,8 @@ async function loadNativeAttachmentBytes(workspace, path, readPath, workspaces, 
         size = Number(metadata.size ?? 0);
         if (!Number.isSafeInteger(size) || size < 0)
             throw new Error(`Remote attachment reported an invalid size: ${path}`);
-        if (size > NATIVE_ATTACHMENT_MAX_BYTES)
-            throw new Error(`Native attachment exceeds the ${Math.floor(NATIVE_ATTACHMENT_MAX_BYTES / (1024 * 1024))} MiB inline MCP limit: ${path} (${size} bytes). Do not fall back to a local model; reduce/split the source or use a future streamed resource path.`);
+        if (size > NATIVE_ATTACHMENT_ARCHIVE_MAX_BYTES)
+            throw new Error(`Native attachment exceeds the ${Math.floor(NATIVE_ATTACHMENT_ARCHIVE_MAX_BYTES / (1024 * 1024))} MiB preservation limit: ${path} (${size} bytes). Use a smaller source or split it before reading.`);
         bytes = await remoteAgents.readWhole(workspace, path);
         if (bytes === null)
             throw new Error(`Remote attachment disappeared while reading: ${path}`);
@@ -1764,8 +1767,8 @@ async function loadNativeAttachmentBytes(workspace, path, readPath, workspaces, 
         if (!metadata.isFile())
             throw new Error(`Attachment is not a regular file: ${path}`);
         size = metadata.size;
-        if (size > NATIVE_ATTACHMENT_MAX_BYTES)
-            throw new Error(`Native attachment exceeds the ${Math.floor(NATIVE_ATTACHMENT_MAX_BYTES / (1024 * 1024))} MiB inline MCP limit: ${path} (${size} bytes). Do not fall back to a local model; reduce/split the source or use a future streamed resource path.`);
+        if (size > NATIVE_ATTACHMENT_ARCHIVE_MAX_BYTES)
+            throw new Error(`Native attachment exceeds the ${Math.floor(NATIVE_ATTACHMENT_ARCHIVE_MAX_BYTES / (1024 * 1024))} MiB preservation limit: ${path} (${size} bytes). Use a smaller source or split it before reading.`);
         bytes = await readFile(readPath.absolutePath);
     }
     if (bytes.length !== size)
@@ -3801,6 +3804,7 @@ function createMcpServer(config, workspaces, reviewCheckpoints, processSessions,
             "Return a local or Remote Workspace image/PDF directly to the MCP client as native multimodal content.",
             "Use this instead of shell, local subagents, OCR, pdftotext, or Codex runtime tools when the model needs to inspect a PNG, JPEG, WebP, GIF, SVG, or PDF from a workspace.",
             "Raster images are returned as MCP image blocks; PDF and SVG files are returned as embedded MCP resource blocks. No local model or Codex invocation is performed.",
+            "If the serialized native response would exceed DevSpace's conservative media budget, use the returned execution receipt to read the preserved attachment instead of retrying the original tool.",
             "Call open_workspace first and pass workspaceId.",
         ].join(" "),
         inputSchema: {
@@ -4991,35 +4995,32 @@ export function createServer(config = loadConfig(), options = {}) {
         const requestId = res.locals.requestId;
         const sessionId = req.header("mcp-session-id");
         const initializeRequest = req.method === "POST" && isInitializeRequest(req.body);
-        await new Promise((resolve, reject) => {
-            bearerAuth(req, res, (error) => {
-                if (error)
-                    reject(error);
-                else
-                    resolve();
-            });
-        });
-        if (res.headersSent)
-            return;
-        if (!req.auth?.resource || !checkResourceAllowed({ requestedResource: req.auth.resource, configuredResource: resourceServerUrl })) {
-            logEvent(config.logging, "warn", "auth_denied", {
+        const peer = watchMcpPeer(req, res);
+        let releaseInit;
+        let freshInitTransport;
+        try {
+            if (!await awaitMcpAuthorization(bearerAuth, req, res, peer.signal))
+                return;
+            if (res.headersSent)
+                return;
+            if (!req.auth?.resource || !checkResourceAllowed({ requestedResource: req.auth.resource, configuredResource: resourceServerUrl })) {
+                logEvent(config.logging, "warn", "auth_denied", {
+                    requestId,
+                    method: req.method,
+                    path: requestPath(req),
+                    reason: "invalid_oauth_resource",
+                    ...requestLogFields(req, config),
+                });
+                sendJsonRpcError(res, 401, -32001, "Unauthorized");
+                return;
+            }
+            logEvent(config.logging, "debug", "mcp_request", {
                 requestId,
                 method: req.method,
-                path: requestPath(req),
-                reason: "invalid_oauth_resource",
-                ...requestLogFields(req, config),
+                sessionIdPresent: Boolean(sessionId),
+                sessionIdPrefix: sessionIdPrefix(sessionId),
+                isInitialize: initializeRequest,
             });
-            sendJsonRpcError(res, 401, -32001, "Unauthorized");
-            return;
-        }
-        logEvent(config.logging, "debug", "mcp_request", {
-            requestId,
-            method: req.method,
-            sessionIdPresent: Boolean(sessionId),
-            sessionIdPrefix: sessionIdPrefix(sessionId),
-            isInitialize: initializeRequest,
-        });
-        try {
             let transport;
             let initializedServer;
             let sessionLease;
@@ -5041,17 +5042,14 @@ export function createServer(config = loadConfig(), options = {}) {
             else if (initializeRequest) {
                 // Session construction registers a large tool catalog and writes
                 // capability state. Gate bursts independently of ordinary calls.
-                let releaseInit;
                 try{
-                    releaseInit=await governor.acquire("initialize");
-                    await dbReady.ready();
+                    releaseInit=await acquireMcpAdmission(governor,dbReady,"initialize",peer.signal);
                 }catch(error){
-                    releaseInit?.();
-                    sendJsonRpcError(res,503,-32000,String(error?.message||"MCP_OVERLOADED_BEFORE_EXECUTION"));
+                    if(!peer.signal.aborted&&maySendMcpResponse(res))
+                        sendJsonRpcError(res,503,-32000,String(error?.message||"MCP_OVERLOADED_BEFORE_EXECUTION"));
                     return;
                 }
-                if(res.destroyed){releaseInit?.();return;}
-                res.once("close",releaseInit);
+                if(peer.signal.aborted||res.destroyed)return;
                 transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: () => randomUUID(),
                     eventStore:replayPool.session(),retryInterval:1500,
@@ -5065,6 +5063,7 @@ export function createServer(config = loadConfig(), options = {}) {
                         });
                     },
                 });
+                freshInitTransport=transport;
                 const send=transport.send.bind(transport);
                 transport.send=async(message,options)=>{
                     const delivery=toolDeliveryScope.getStore();
@@ -5072,7 +5071,8 @@ export function createServer(config = loadConfig(), options = {}) {
                     if(message?.result&&receipt&&delivery?.journal){
                         await delivery.journal.complete(receipt,message.result).catch(()=>{});
                     }
-                    if(wireBytes(message)>WIRE_BYTES){
+                    const nativeReceipt=nativeAttachmentBudget(message);
+                    if(nativeReceipt||wireBytes(message)>WIRE_BYTES){
                         streamHealth.oversized++;
                         // Tools outside registerAppTool and oversized resources
                         // still receive a durable receipt when authenticated.
@@ -5084,7 +5084,7 @@ export function createServer(config = loadConfig(), options = {}) {
                                 await resultJournal.complete(receipt,message.result);
                             }catch{}
                         }
-                        message=compactToolResult(message,receipt);
+                        message=nativeReceipt?compactNativeAttachmentResult(message,receipt):compactToolResult(message,receipt);
                     }
                     try{
                         await send(message,options);
@@ -5127,6 +5127,7 @@ export function createServer(config = loadConfig(), options = {}) {
                 });
                 initializedServer = server;
                 await server.connect(transport);
+                if(peer.signal.aborted||res.destroyed)return;
             }
             else {
                 sendJsonRpcError(res, 400, -32000, "No valid MCP session");
@@ -5162,17 +5163,14 @@ export function createServer(config = loadConfig(), options = {}) {
                 if(call){
                     // Do not admit a new effect while the database is externally
                     // write-locked. The worker wait leaves HTTP and heartbeats live.
-                    const admissionAbort=new AbortController();
-                    const onClose=()=>{if(!res.writableFinished)admissionAbort.abort();};
-                    res.once("close",onClose);
                     try{
-                        releaseAdmission=await governor.acquire(String(call.name||""),admissionAbort.signal);
-                        await dbReady.ready();
-                        if(admissionAbort.signal.aborted)throw Error("MCP_REQUEST_CANCELLED_BEFORE_EXECUTION");
+                        releaseAdmission=await acquireMcpAdmission(governor,dbReady,String(call.name||""),peer.signal);
                     }catch(error){
-                        if(!res.destroyed)sendJsonRpcError(res,503,-32000,String(error?.message||"MCP_OVERLOADED_BEFORE_EXECUTION")+"; tool was not started.");
+                        if(!peer.signal.aborted&&maySendMcpResponse(res))
+                            sendJsonRpcError(res,503,-32000,String(error?.message||"MCP_OVERLOADED_BEFORE_EXECUTION")+"; tool was not started.");
                         return;
-                    }finally{res.off("close",onClose);}
+                    }
+                    if(peer.signal.aborted||res.destroyed)return;
                     const gate=modelWorkflowGates.get(transport);
                     const decision=gate?.authorize(
                         String(call.name||""),call.arguments||{},scope);
@@ -5296,12 +5294,27 @@ export function createServer(config = loadConfig(), options = {}) {
             }
         }
         catch (error) {
-            logEvent(config.logging, "error", "mcp_request_error", {
-                requestId,
-                error: error instanceof Error ? error.message : String(error),
-            });
-            if (!res.headersSent) {
-                sendJsonRpcError(res, 500, -32603, "Internal server error");
+            if (!isExpectedMcpPeerClose(error,req,res,peer.signal)) {
+                logEvent(config.logging, "error", "mcp_request_error", {
+                    requestId,
+                    error: error instanceof Error ? error.message : String(error),
+                });
+                if (maySendMcpResponse(res)) {
+                    sendJsonRpcError(res, 500, -32603, "Internal server error");
+                }
+            }
+        }
+        finally {
+            peer.dispose();
+            try {
+                await closeUnregisteredMcpTransport(freshInitTransport);
+            }
+            catch (error) {
+                if (!isExpectedMcpPeerClose(error,req,res,peer.signal))
+                    logEvent(config.logging,"warn","mcp_unregistered_init_close_failed",{requestId});
+            }
+            finally {
+                releaseInit?.();
             }
         }
     });

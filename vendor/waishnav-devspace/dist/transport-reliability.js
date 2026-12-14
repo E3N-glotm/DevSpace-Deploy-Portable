@@ -6,6 +6,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 // Budget the complete JSON-RPC envelope, not source bytes or token estimates.
 // Leave headroom for SDK SSE framing, event IDs, UTF-8 and intermediary headers.
 export const WIRE_BYTES = 960 * 1024;
+// A separate conservative DevSpace policy for native image/PDF/SVG blocks.
+// It is not a claim about a universal client's maximum. Budget the escaped
+// JSON-RPC envelope and reserve room for the SDK's SSE event/id framing.
+export const NATIVE_ATTACHMENT_WIRE_BYTES = 512 * 1024;
+const NATIVE_ATTACHMENT_SSE_RESERVE = 1024;
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_STORE_BYTES = 1024 * 1024 * 1024;
 const MAX_STORE_RECORDS = 12000;
@@ -199,9 +204,67 @@ export class ToolResultJournal {
         return {isError:true,content:[{type:"text",text:"Exact request retry was not re-executed. Receipt "+r.id+" status="+r.status+". Use tool_result_status or tool_result_list to verify outcome before retrying."}]};
     }
 }
+// Only results explicitly identified as native attachments by read or
+// read_attachment use this lower ceiling. Plain results keep WIRE_BYTES.
+export function nativeAttachmentBudget(message) {
+    const result = message?.result;
+    const kind = result?.structuredContent?.attachmentKind;
+    if ((kind !== "image" && kind !== "resource") || !Array.isArray(result?.content)) return false;
+    const jsonBudget = NATIVE_ATTACHMENT_WIRE_BYTES - NATIVE_ATTACHMENT_SSE_RESERVE;
+    let b64Chars = 0;
+    for (const block of result.content) {
+        const data = kind === "image" && block?.type === "image" ? block.data
+            : kind === "resource" && block?.type === "resource" ? block.resource?.blob
+            : undefined;
+        if (typeof data !== "string") continue;
+        b64Chars += data.length;
+        // Base64 alone already exceeds the budget; avoid reserializing a
+        // known large payload just to decide not to send it.
+        if (b64Chars >= jsonBudget) return true;
+    }
+    return b64Chars > 0 && wireBytes(message) > jsonBudget;
+}
+
+export function compactNativeAttachmentResult(message, receipt) {
+    const result = message.result;
+    const s = result.structuredContent ?? {};
+    const receiptId = validId(receipt?.id) ? receipt.id : undefined;
+    const archived = Boolean(receiptId && receipt?.hasResult === true);
+    const attachmentDelivery = {
+        mode: archived ? "archived" : "unavailable",
+        ...(receiptId ? { receiptId } : {}),
+        ...(archived ? { view: "attachment", blockIndex: 0 } : {}),
+    };
+    const displayPath = boundedText(s.path, 2048);
+    const displayMime = boundedText(s.mimeType, 256);
+    const size = Number.isSafeInteger(s.size) && s.size >= 0 ? s.size : undefined;
+    const note = archived
+        ? `Native attachment not sent inline: ${displayPath} (${displayMime}, ${size ?? "unknown"} bytes) exceeded the safe native MCP response budget. Full original attachment is preserved. Receipt ${receiptId}; use tool_result_read with view=attachment, blockIndex=0, and follow nextOffset. Do not repeat the original read.`
+        : `Native attachment not sent inline: ${displayPath} exceeded the safe native MCP response budget, and no recoverable attachment archive is available.`;
+    const structuredContent = {
+        result: note, path: displayPath, mimeType: displayMime, size,
+        attachmentKind: s.attachmentKind, attachmentDelivery,
+    };
+    for (const key of ["devspacePreFinalBarrier", "anchorToolCallRequired"]) {
+        if (s[key] !== undefined && wireBytes(s[key]) <= 24000) structuredContent[key] = s[key];
+    }
+    return {
+        jsonrpc: "2.0", id: message.id,
+        result: {
+            ...(result.isError === true || !archived ? { isError: true } : {}),
+            content: [{ type: "text", text: note }],
+            structuredContent,
+            _meta: { devspaceResultReceipt: { receiptId, archived, status: receipt?.status } },
+        },
+    };
+}
+
 // Large tool results retain the original bytes in the journal. Return a small
 // model-readable receipt rather than an SSE event that the client cannot parse.
 export function compactToolResult(message,receipt){
+    // Exact-request replay calls this same policy, never emitting base64 the
+    // initial live delivery intentionally omitted.
+    if(nativeAttachmentBudget(message))return compactNativeAttachmentResult(message,receipt);
     if(wireBytes(message)<=WIRE_BYTES)return message;
     if(!message?.result||typeof message.result!=="object"){
         return {jsonrpc:"2.0",id:message?.id??null,error:{code:-32000,message:"MCP response exceeds the safe wire budget.",data:{receiptId:receipt?.id}}};
