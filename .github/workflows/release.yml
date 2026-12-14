@@ -372,9 +372,26 @@ jobs:
           $patterns | ForEach-Object { $_ >> $env:GITHUB_OUTPUT }
           $delimiter >> $env:GITHUB_OUTPUT
 
+      - name: Preserve existing releases and drafts
+        id: release_guard
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: v${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -cnotmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag' }
+          $tags = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0 -or !$tags.Count) { throw 'Cannot verify existing releases' }
+          if ($tags -ccontains $env:RELEASE_TAG) {
+            Write-Host "Preserving existing $env:RELEASE_TAG release and assets (including drafts)."
+          } else { 'publish=true' >> $env:GITHUB_OUTPUT }
+
       - name: Publish GitHub Release
+        if: steps.release_guard.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          overwrite_files: false
           tag_name: v${{ steps.version.outputs.version }}
           name: DevSpace Portable ${{ steps.version.outputs.version }}
           body_path: docs/releases/HOTFIX-${{ steps.version.outputs.version }}.md
