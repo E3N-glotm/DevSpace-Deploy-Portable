@@ -53,6 +53,8 @@ def main():
     changes = {name: (ROOT / name).read_bytes() for name in SOURCE_FILES}
     core = {name: (ROOT / "vendor/waishnav-devspace" / name).read_bytes() for name in CORE_FILES}
     changes.update({CORE + name: data for name, data in core.items()})
+    # The preview also carries audited source copies for its isolated tests.
+    changes.update({"vendor/waishnav-devspace/" + name: data for name, data in core.items()})
     try:
         with zipfile.ZipFile(base) as archive:
             files = [i.filename.removeprefix(PREFIX) for i in archive.infolist() if not i.is_dir()]
@@ -96,6 +98,10 @@ def main():
                 manifest["keyFiles"]["vendor/waishnav-devspace/" + name + ".sha256"] = sha(data)
             changes["VERSION-MANIFEST.json"] = json_bytes(manifest)
             hashes = old | {name: sha(data) for name, data in changes.items()}
+            for key, expected in manifest.get("keyFiles", {}).items():
+                name = key.removesuffix(".sha256")
+                if name in hashes and hashes[name] != expected:
+                    raise ValueError(f"Manifest and packaged member disagree: {name}")
             with zipfile.ZipFile(partial, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=3, strict_timestamps=False) as target:
                 for name, expected in sorted(hashes.items()):
                     if name in changes:
