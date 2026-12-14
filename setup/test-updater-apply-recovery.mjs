@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -23,6 +24,7 @@ const UPDATER_SOURCE = readFileSync(SOURCE_UPDATER, "utf8");
 const POWERSHELL = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const NOOP_EXE = join(process.env.SystemRoot || "C:\\Windows", "System32", "where.exe");
 const LONG_RUNNING_EXE = join(process.env.SystemRoot || "C:\\Windows", "System32", "ping.exe");
+const testEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DEVSPACE_|NODE_OPTIONS$|NODE_PATH$)/i.test(key)));
 
 assert.match(UPDATER_SOURCE, /function Stop-ValidatedPortableUiProcessObject/);
 assert.match(UPDATER_SOURCE, /Stop-ValidatedPortableUiProcessObject \$process/);
@@ -86,8 +88,22 @@ const events = path.join(state, "mock-manager-events.jsonl");
 const tasks = path.join(state, "mock-tasks-installed");
 const starts = path.join(state, "mock-start-count");
 const command = process.argv[2] || "";
+const scenario = process.env.DEVSPACE_TEST_RUNTIME_CASE;
+const listenerReady = path.join(state, "fixture-ready");
+const listenerStop = path.join(state, "fixture-stop");
+function awaitListener(running) {
+  for (let i = 0; i < 200; i++) {
+    if (fs.existsSync(listenerReady) === running) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  throw Error("Timed out waiting for mock listener");
+}
 fs.appendFileSync(events, JSON.stringify({ command, at: new Date().toISOString() }) + "\n");
 if (command === "stop") {
+  if (fs.existsSync(listenerReady)) {
+    fs.writeFileSync(listenerStop, "stop");
+    awaitListener(false);
+  }
   if (process.env.DEVSPACE_TEST_FAIL_STOP === "1") {
     process.stderr.write("simulated pre-update stop failure\n");
     process.exit(6);
@@ -96,8 +112,31 @@ if (command === "stop") {
   process.exit(0);
 }
 if (command === "install-tasks") {
+  if (scenario === "lost-tasks" && !fs.existsSync(tasks)) {
+    fs.writeFileSync(tasks, "failed once");
+    process.stderr.write("task scheduler unavailable\n");
+    process.exit(1);
+  }
   fs.writeFileSync(tasks, "installed\n");
   process.stdout.write("mock tasks installed\n");
+  process.exit(0);
+}
+if (command === "start-local") {
+  if (!fs.existsSync(tasks)) throw Error("tasks missing");
+  if (process.env.DEVSPACE_TEST_RUNTIME_CASE === "local-crash") {
+    process.stderr.write("DevSpace local service failed after 3 attempts: did not expose local metadata\n");
+    process.exit(5);
+  }
+  if (process.env.DEVSPACE_TEST_RUNTIME_CASE === "preexisting-offline") {
+    process.stderr.write("Saved local port is invalid. Save the configuration again.\n");
+    process.exit(5);
+  }
+  if (scenario === "public-offline" || scenario === "lost-listener") {
+    require("node:child_process").spawn(process.execPath, [path.join(state, "fixture-listener.cjs")],
+      {stdio:"ignore", windowsHide:true, detached:true}).unref();
+    awaitListener(true);
+  }
+  process.stdout.write("local metadata healthy\n");
   process.exit(0);
 }
 if (command === "start") {
@@ -107,6 +146,12 @@ if (command === "start") {
   }
   const count = fs.existsSync(starts) ? Number(fs.readFileSync(starts, "utf8")) + 1 : 1;
   fs.writeFileSync(starts, String(count));
+  if (scenario === "lost-listener" && count === 1) {
+    fs.writeFileSync(listenerStop, "stop");
+    awaitListener(false);
+    process.stderr.write("public connection failed\n");
+    process.exit(1);
+  }
   if (process.env.DEVSPACE_TEST_FAIL_FIRST_START === "1" && count === 1) {
     process.stderr.write("simulated post-update start failure\n");
     process.exit(5);
@@ -138,7 +183,7 @@ function runApply(fixture) {
     "-Action", "Apply",
     "-Root", fixture.root,
     "-Repository", "E3N-glotm/DevSpace-Deploy-Portable",
-    "-CurrentVersion", "1.1.26",
+    "-CurrentVersion", fixture.runtimeCase ? "1.2.2" : "1.1.26",
     "-StagingPath", fixture.stage,
     "-UiPid", "0",
   ], {
@@ -147,9 +192,10 @@ function runApply(fixture) {
     windowsHide: true,
     timeout: 120_000,
     env: {
-      ...process.env,
+      ...testEnv,
       DEVSPACE_TEST_FAIL_FIRST_START: fixture.failFirstStart ? "1" : "0",
       DEVSPACE_TEST_FAIL_STOP: fixture.failStop ? "1" : "0",
+      DEVSPACE_TEST_RUNTIME_CASE: fixture.runtimeCase || "",
     },
   });
 }
@@ -183,7 +229,7 @@ process.exit(p.status ?? 1);
     encoding: "utf8",
     windowsHide: true,
     timeout: 120_000,
-    env: { ...process.env, DEVSPACE_TEST_FAIL_FIRST_START: "0", DEVSPACE_TEST_FAIL_STOP: "0" },
+    env: { ...testEnv, DEVSPACE_TEST_FAIL_FIRST_START: "0", DEVSPACE_TEST_FAIL_STOP: "0" },
   });
 }
 
@@ -226,6 +272,145 @@ function updateBackups(root) {
 function managerCommands(root) {
   return readFileSync(join(root, "data", "state", "mock-manager-events.jsonl"), "utf8")
     .trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line).command);
+}
+
+// Exercise the actual staged PowerShell transaction. The manager stub only
+// substitutes for user-level tasks, tunnel and UI; the target Node process
+// runs the shipped pruning helper and real ES module resolution.
+function testRuntimeTransaction(runtimeCase) {
+  const fixture = createFixture({ failFirstStart: runtimeCase === "public-offline", isolatedRuntimeNode: true });
+  fixture.runtimeCase = runtimeCase;
+  const { root, stage } = fixture;
+  const payload = join(stage, "payload");
+  const relativeModules = "app/node_modules";
+  const cliDir = relativeModules + "/@waishnav/devspace/dist";
+  const shadow = relativeModules + "/@earendil-works/pi-coding-agent/node_modules/cross-spawn";
+  const child = relativeModules + "/@earendil-works/pi-coding-agent/dist/utils/child-process.js";
+  const full = runtimeCase === "local-crash";
+  const config = join(root, "data/config/config.json");
+  const listenerScript = join(root, "data/state/fixture-listener.cjs");
+  const listenerReady = join(root, "data/state/fixture-ready");
+  const listenerStop = join(root, "data/state/fixture-stop");
+  const auth = join(root, "data/config/auth.json");
+  const originalAuth = readFileSync(auth);
+  const originals = new Map();
+  const changedFiles = [];
+  const put = (base, name, contents) => {
+    const out = join(base, name);
+    mkdirSync(dirname(out), { recursive: true });
+    writeFileSync(out, contents);
+  };
+  const old = (name, contents) => {
+    originals.set(name, contents);
+    put(root, name, contents);
+  };
+  const target = (name, contents) => {
+    put(payload, name, contents);
+    changedFiles.push({ path: name, sha256: createHash("sha256").update(contents).digest("hex") });
+  };
+  try {
+    // Bind only a temporary loopback port. No machine tasks are created.
+    writeFileSync(listenerScript, [
+      "const fs = require('node:fs'), path = require('node:path'), net = require('node:net');",
+      "const data = path.resolve(__dirname, '..');",
+      "const ready = path.join(__dirname, 'fixture-ready');",
+      "const pid = path.join(data, 'run', 'devspace.pid');",
+      "const srv = net.createServer(c => c.end());",
+      "srv.listen(0, '127.0.0.1', () => {",
+      "fs.mkdirSync(path.dirname(pid), {recursive:true});",
+      "fs.writeFileSync(path.join(data, 'config/config.json'), JSON.stringify({port:srv.address().port}));",
+      "fs.writeFileSync(pid, String(process.pid)); fs.writeFileSync(ready, 'ok');",
+      "});",
+      "function close(){srv.close(() => {fs.rmSync(pid,{force:true});fs.rmSync(ready,{force:true});process.exit(0);});}",
+      "setInterval(() => {if(fs.existsSync(path.join(__dirname, 'fixture-stop'))) close();},40);",
+      "setTimeout(close, 120000);",
+    ].join('\n'));
+    if (runtimeCase === "lost-tasks") {
+      spawn(join(root, "runtime/node/node.exe"), [listenerScript], {stdio:"ignore",windowsHide:true,env:testEnv}).unref();
+      assert.ok(waitFor(() => existsSync(listenerReady),5000));
+    }
+    old("VERSION-MANIFEST.json", JSON.stringify({runtime:{devspacePortable:"1.2.2"}}));
+    old(relativeModules + "/.package-lock.json", JSON.stringify({packages:{"node_modules/cross-spawn":{}}}));
+    old(cliDir + "/cli.js", "// previous CLI\n");
+    target("VERSION-MANIFEST.json", JSON.stringify({runtime:{devspacePortable:"1.2.3"}}));
+    target("setup/prune-obsolete-modules.cjs", readFileSync(join(SOURCE_ROOT, "setup/prune-obsolete-modules.cjs")));
+    if (full) {
+      target("setup/portable-manager.cjs", readFileSync(join(root, "setup/portable-manager.cjs")));
+      target(relativeModules + "/.package-lock.json", originals.get(relativeModules + "/.package-lock.json"));
+    }
+    // An already broken 1.2.2 has no new deletedFiles entries. Importing
+    // this child before the prune step must fail despite the healthy parent.
+    mkdirSync(join(full ? payload : root, shadow), {recursive:true});
+    target(relativeModules + "/cross-spawn/index.js", "module.exports = 'resolved';");
+    target(relativeModules + "/@earendil-works/pi-coding-agent/package.json", '{"type":"module"}');
+    target(child, "import spawn from 'cross-spawn'; if (spawn !== 'resolved') throw Error('wrong dependency');");
+    target(cliDir + "/cli.js", "if (process.argv[2] !== '--version') throw Error('wrong probe');" +
+      "require('../../../@earendil-works/pi-coding-agent/dist/utils/child-process.js');" +
+      (runtimeCase === "bad-import" ? "require('./missing-module.cjs');" : ""));
+    target(cliDir + "/server.js", runtimeCase === "bad-server" ? "throw Error('server import failed');" : "module.exports = {};");
+    target(relativeModules + "/better-sqlite3/index.js",
+      "module.exports = class Database { constructor(name) { if (name !== ':memory:') throw Error('not isolated'); } close() {} };");
+    if (!full) {
+      const deltaManifestPath = join(stage, "delta.json");
+      writeJson(deltaManifestPath, { fromVersion:"1.2.2", toVersion:"1.2.3", changedFiles, deletedFiles:[] });
+      writeJson(join(stage, "stage-info.json"), { targetVersion:"1.2.3", updateMode:"incremental", payloadRoot:payload, deltaManifestPath });
+    } else {
+      writeJson(join(stage, "stage-info.json"), { targetVersion:"1.2.3", updateMode:"full", payloadRoot:payload });
+    }
+    if (runtimeCase === "unconfigured") rmSync(config);
+    const applied = runApply(fixture);
+    const diagnostic = (applied.stderr || "") + (applied.stdout || "");
+    const resultPath = join(root, "data/state/update-result.json");
+    assert.ok(existsSync(resultPath), diagnostic);
+    const result = readJson(resultPath);
+    assert.deepEqual(readFileSync(auth), originalAuth, "persistent auth changed");
+    assert.equal(result.localServiceWasRunning, runtimeCase === "lost-tasks", diagnostic);
+    if (["bad-import", "bad-server", "local-crash", "lost-listener", "lost-tasks", "wrong-listener"].includes(runtimeCase)) {
+      assert.notEqual(applied.status, 0, diagnostic);
+      assert.equal(result.success, false);
+      assert.equal(result.runtimeFailure, true, diagnostic);
+      assert.equal(result.runtimeVerified, !["bad-import", "bad-server"].includes(runtimeCase), diagnostic);
+      assert.equal(result.rolledBack, true, diagnostic);
+      assert.equal(result.backupRetained, true);
+      assert.equal(result.servicesRecovered, true);
+      assert.deepEqual(result.rollbackErrors, []);
+      assert.equal(result.backupPath, join(root, updateBackups(root)[0]));
+      for (const [name, expected] of originals) {
+        assert.equal(readFileSync(join(root, name), "utf8"), expected, "restored " + name);
+        if (full || changedFiles.some(entry => entry.path === name)) {
+          assert.equal(readFileSync(join(result.backupPath, name), "utf8"), expected, "retained " + name);
+        }
+      }
+      if (!full) assert.equal(existsSync(join(root, relativeModules, "better-sqlite3")), false, "rollback left a shadow");
+      const startup = result.runtimeVerified ? ["install-tasks"] : [];
+      if (result.runtimeVerified && runtimeCase !== "lost-tasks") startup.push("start-local");
+      if (runtimeCase === "lost-listener") startup.push("start");
+      assert.deepEqual(managerCommands(root), ["stop", ...startup, "stop", "install-tasks", "start"]);
+    } else {
+      assert.equal(applied.status, 0, diagnostic);
+      assert.equal(result.success, true);
+      assert.equal(result.runtimeVerified, true);
+      assert.equal(existsSync(join(root, shadow)), false);
+      assert.equal(result.servicesRecovered, runtimeCase === "unconfigured");
+      assert.equal(result.localServiceReady, runtimeCase === "public-offline");
+      assert.deepEqual(updateBackups(root), []);
+      assert.deepEqual(managerCommands(root), runtimeCase === "unconfigured" ? ["stop"] :
+        ["stop","install-tasks","start-local",...(runtimeCase === "public-offline" ? ["start"] : [])]);
+    }
+    console.log(JSON.stringify({runtimeCase, passed:true}));
+  } finally {
+    if (existsSync(listenerReady)) {
+      writeFileSync(listenerStop, "stop");
+      assert.ok(waitFor(() => !existsSync(listenerReady), 5000));
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    rmSync(root,{recursive:true,force:true,maxRetries:30,retryDelay:100});
+  }
+}
+
+for (const name of ["public-offline", "lost-listener", "lost-tasks", "wrong-listener",
+  "bad-import", "bad-server", "local-crash", "preexisting-offline", "unconfigured"]) {
+  testRuntimeTransaction(name);
 }
 
 const successFixture = createFixture();

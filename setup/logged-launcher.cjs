@@ -12,6 +12,21 @@ if (!logFile || !executable) {
 
 fs.mkdirSync(path.dirname(logFile), { recursive: true });
 const logFd = fs.openSync(logFile, "a");
+// 1.2.0-1.2.2 stage their *installed* updater.  Its Apply cannot know
+// about empty dependency shadows.  The incoming launcher, however, runs
+// before the first ESM import even when the previous server was down.
+if (args.at(-1) === "serve" && path.basename(args.at(-2) || "") === "cli.js") {
+  try {
+    const { pruneObsoleteModules } = require("./prune-obsolete-modules.cjs");
+    const { removed } = pruneObsoleteModules(path.resolve(__dirname, ".."));
+    const count = Array.isArray(removed) ? removed.length : removed;
+    if (count) fs.writeSync(logFd, `[dependency-recovery] removed ${count} obsolete empty directories\n`);
+  } catch (error) {
+    fs.writeSync(logFd, `[dependency-recovery-error] ${error.message}\n`);
+    fs.closeSync(logFd);
+    process.exit(1);
+  }
+}
 const child = childProcess.spawn(executable, args, {
   cwd: process.cwd(),
   windowsHide: true,

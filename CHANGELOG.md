@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3
+
+- Repair stale empty dependency directories left after blockmap upgrades, including already affected 1.2.2 installations.
+- Separate local startup verification from tunnel availability and retain the transaction backup on a local startup failure.
+- See [1.2.3 release notes](docs/releases/HOTFIX-1.2.3.md).
+
 ## 1.2.2
 
 - Return a scoped, paged receipt when an inline media response would exceed the media budget. Small attachments stay inline.

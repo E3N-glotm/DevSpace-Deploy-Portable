@@ -121,6 +121,9 @@ Invoke-NativeChecked -FilePath "node" -ArgumentList @("setup\test-crash-network-
 Write-Host "==> setup/test-agent-ssh-recovery-contract.mjs"
 Invoke-NativeChecked -FilePath "node" -ArgumentList @("setup\test-agent-ssh-recovery-contract.mjs") -FailureMessage "Test failed: setup/test-agent-ssh-recovery-contract.mjs"
 
+Write-Host "==> setup/test-updater-repair-123.py"
+Invoke-NativeChecked -FilePath "python" -ArgumentList @("setup\test-updater-repair-123.py") -FailureMessage "Test failed: setup/test-updater-repair-123.py"
+
 Write-Host "==> setup/test-update-manifest-graph.py"
 Invoke-NativeChecked -FilePath "python" -ArgumentList @("setup\test-update-manifest-graph.py") -FailureMessage "Test failed: setup/test-update-manifest-graph.py"
 
@@ -155,6 +158,7 @@ $Tests = @(
     "setup/test-blockmap-plan.mjs",
     "setup/test-release-migration-contract.mjs",
     "setup/test-updater-apply-recovery.mjs",
+    "setup/test-prune-obsolete-modules.mjs",
     "setup/test-update-launch-ack.mjs",
     "setup/test-dashboard-live-status.mjs",
     "setup/test-dashboard-probe-concurrency.mjs",

@@ -2178,24 +2178,147 @@ function Stop-PortableBeforeApply {
     }
 }
 
-function Repair-PortableTasksAndStart([switch]$IgnoreFailure) {
+function Test-PortableLocalListener {
+    # Only trust the recorded PID when its executable belongs to this root.
+    # An old PID file by itself is not evidence of a previously working service.
+    $process = $null
+    try {
+        $pidPath = Join-Path $Root "data\run\devspace.pid"
+        if (-not (Test-Path -LiteralPath $pidPath -PathType Leaf)) { return $false }
+        $servicePid = [int](Get-Content -LiteralPath $pidPath -Raw -ErrorAction Stop)
+        if ($servicePid -le 0) { return $false }
+        $process = Get-Process -Id $servicePid -ErrorAction Stop
+        if ((Get-ProcessImagePath $process) -ine (Join-Path $Root "runtime\node\node.exe")) { return $false }
+        $config = Get-Content -LiteralPath (Join-Path $Root "data\config\config.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        $port = [int]$config.port
+        $deploymentPath = Join-Path $Root "data\config\deployment.json"
+        if (-not $port -and (Test-Path -LiteralPath $deploymentPath)) {
+            $port = [int](Get-Content -LiteralPath $deploymentPath -Raw -Encoding UTF8 | ConvertFrom-Json).port
+        }
+        if (-not $port) { $port = 7676 }
+        if ($port -lt 1024 -or $port -gt 65535) { return $false }
+        # Avoid a false green from another process answering on that port.
+        # Do not depend on the localized spelling of LISTENING.
+        $listeners = & (Join-Path $env:SystemRoot "System32\netstat.exe") -ano -p TCP
+        $pattern = "^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):$port\s+0\.0\.0\.0:0\s+\S+\s+$servicePid\s*$"
+        return $LASTEXITCODE -eq 0 -and [bool]($listeners -match $pattern) -and -not $process.HasExited
+    } catch {
+        return $false
+    } finally {
+        if ($process) { $process.Dispose() }
+    }
+}
+
+function Invoke-PortableRuntimeCheck([string]$Label, [string[]]$Arguments) {
+    # Keep PS 5.1 from turning harmless native stderr warnings into failures.
+    # All arguments are either canonical (quote-free) Windows paths or fixed
+    # literals below. Do not pass values through cmd.exe or Invoke-Expression.
+    $node = Join-Path $Root "runtime\node\node.exe"
+    $process = New-Object Diagnostics.Process
+    try {
+        $process.StartInfo.FileName = $node
+        $process.StartInfo.WorkingDirectory = $Root
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        foreach ($name in @($process.StartInfo.EnvironmentVariables.Keys)) {
+            if ($name -like 'DEVSPACE_*' -or $name -in @('NODE_OPTIONS', 'NODE_PATH')) {
+                $process.StartInfo.EnvironmentVariables.Remove($name)
+            }
+        }
+        $process.StartInfo.Arguments = ($Arguments | ForEach-Object {
+            if ($_ -match '"|\\$') { throw "Invalid local preflight argument." }
+            '"' + $_ + '"'
+        }) -join " "
+        if (-not $process.Start()) { throw "Local runtime check could not start: $Label." }
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(60000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw "Local runtime check timed out: $Label."
+        }
+        if ($process.ExitCode -ne 0) {
+            $detail = ([string]$stderr.Result).Trim()
+            if ($detail.Length -gt 1024) { $detail = $detail.Substring(0, 1024) }
+            throw "Local runtime check failed: $Label (exit $($process.ExitCode)). $detail"
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Assert-UpdatedPortableRuntime([string]$BackupPath) {
+    # Use the fully installed, verified tree, not the changed-files payload.
+    # Even a transaction with no deletions can inherit 1.2.2's empty shadows.
+    $prune = Join-Path $Root "setup\prune-obsolete-modules.cjs"
+    $cli = Join-Path $Root "app\node_modules\@waishnav\devspace\dist\cli.js"
+    Invoke-PortableRuntimeCheck "dependency cleanup" @($prune, $Root, $BackupPath)
+    Invoke-PortableRuntimeCheck "DevSpace CLI imports" @($cli, "--version")
+    # Serve also loads a native SQLite binding and a lazy server import.
+    # Check those without opening the user's database or binding a port.
+    $probe = @'
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+const cli = pathToFileURL(process.argv[1]);
+const Database = createRequire(cli)('better-sqlite3');
+new Database(':memory:').close();
+await import(new URL('./server.js', cli));
+'@
+    Invoke-PortableRuntimeCheck "SQLite and server imports" @("--input-type=module", "-e", $probe, $cli)
+    Write-UpdateLog "Installed dependency cleanup, CLI, SQLite and server import checks passed."
+}
+
+function Repair-PortableTasksAndStart([switch]$IgnoreFailure, [switch]$CheckLocal, [switch]$WasRunning) {
     $result = [ordered]@{
         success = $false
         tasks = ""
         services = ""
         error = ""
+        localReady = $false
+        localFatal = $false
     }
     try {
         # Task definitions are executable deployment state, not durable user
         # data. Recreate them after every program-file transaction so a missing,
         # stale, or externally cleaned task cannot leave an otherwise valid
         # update in a half-applied state.
+        $phase = "tasks"
         $result.tasks = Invoke-Manager "install-tasks"
+        if ($CheckLocal) {
+            # start-local checks both loopback metadata endpoints. It does
+            # not start the tunnel or probe the public URL. A failed public
+            # recovery must never mask a local startup regression.
+            $phase = "local"
+            $null = Invoke-Manager "start-local"
+            $result.localReady = Test-PortableLocalListener
+            if (-not $result.localReady) {
+                $result.localFatal = $true
+                throw "Local service readiness did not match this installation's Node listener."
+            }
+        }
+        $phase = "public"
         $result.services = Invoke-Manager "start"
         $result.success = $true
     } catch {
         $result.error = $_.Exception.Message
+        if ($CheckLocal -and $phase -ne "public") {
+            # A machine that was already offline can have invalid saved
+            # configuration or a disabled task host. Only positive evidence
+            # of a failed runtime (or loss of an active service) is fatal.
+            $result.localFatal = $result.localFatal -or $WasRunning -or
+                $result.error -match 'ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|ERR_PACKAGE_|ERR_INVALID_PACKAGE|SyntaxError:|DevSpace local service failed after|better-sqlite3 could not load|(?:Node|DevSpace CLI|Git Bash) is missing'
+        }
         if (-not $IgnoreFailure) { throw }
+    }
+    # Public recovery can take time. Never report a vanished local process
+    # as a mere tunnel warning, even if it passed its first loopback probe.
+    if ($CheckLocal -and $result.localReady -and -not (Test-PortableLocalListener)) {
+        $result.localReady = $false
+        $result.localFatal = $true
+        $result.success = $false
+        $result.error = "Local Node listener exited during service recovery."
     }
     return [pscustomobject]$result
 }
@@ -2314,6 +2437,8 @@ function Apply-StagedUpdate {
     Stop-PortableUiBeforeApply $UiPid
 
     $shouldRestartServices = (Test-Path (Join-Path $Root "data\config\config.json")) -and (Test-Path (Join-Path $Root "data\config\auth.json"))
+    $checkRuntime = (Compare-Version $targetVersion "1.2.3") -ge 0
+    $localWasRunning = $checkRuntime -and $shouldRestartServices -and (Test-PortableLocalListener)
     Write-UpdateProgress -Phase "applying" -Message "Stopping Portable-owned processes before applying $targetVersion"
     Write-UpdateLog "Stopping Portable services before applying $targetVersion."
     Stop-PortableBeforeApply | Out-Null
@@ -2326,6 +2451,11 @@ function Apply-StagedUpdate {
     $movedNew = New-Object System.Collections.Generic.List[string]
     $backedOriginals = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $installedDuringUpdate = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $newModuleDirectories = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $runtimeFailure = $false
+    $runtimeVerified = $false
+    $localReady = $false
+    $committed = $false
     try {
         Write-UpdateProgress -Phase "applying" -Message "Applying DevSpace Portable $targetVersion program files"
 
@@ -2352,6 +2482,15 @@ function Apply-StagedUpdate {
                             [void]$movedOld.Add($relative)
                         } else {
                             Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+                        }
+                    }
+                    if ($checkRuntime -and $relative.StartsWith("app/node_modules/", [StringComparison]::OrdinalIgnoreCase)) {
+                        $parent = [IO.Path]::GetDirectoryName($target)
+                        $moduleRoot = (Join-Path $Root "app\node_modules") + '\'
+                        while ($parent.StartsWith($moduleRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                               -not (Test-Path -LiteralPath $parent)) {
+                            [void]$newModuleDirectories.Add($parent)
+                            $parent = [IO.Path]::GetDirectoryName($parent)
                         }
                     }
                     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
@@ -2418,21 +2557,30 @@ function Apply-StagedUpdate {
         $newManifest = Get-Content -LiteralPath (Join-Path $Root "VERSION-MANIFEST.json") -Raw | ConvertFrom-Json
         if ([string]$newManifest.runtime.devspacePortable -ne $targetVersion) { throw "Applied version manifest does not report $targetVersion." }
         if ($blockmapChanges) { Invoke-BlockmapPlanVerification $stage $stageInfo $payloadRoot -Installed }
+        if ($checkRuntime) {
+            try {
+                Assert-UpdatedPortableRuntime $backup
+                $runtimeVerified = $true
+            } catch {
+                $runtimeFailure = $true
+                throw
+            }
+        }
         $taskOutput = "Portable is not configured; task reconciliation was skipped."
         $startOutput = "Portable is not configured; service restart was skipped."
         $servicesRecovered = -not $shouldRestartServices
         $serviceRecoveryError = ""
         if ($shouldRestartServices) {
-            # Program-file replacement is the update transaction. Task/tunnel
-            # recovery happens after the new manifest has already been
-            # validated and must not roll back a valid installation merely
-            # because the current network path, tunnel provider, or task host
-            # is temporarily unavailable.
-            $serviceRecovery = Repair-PortableTasksAndStart -IgnoreFailure
+            $serviceRecovery = Repair-PortableTasksAndStart -IgnoreFailure -CheckLocal:$checkRuntime -WasRunning:$localWasRunning
             $taskOutput = [string]$serviceRecovery.tasks
             $startOutput = [string]$serviceRecovery.services
             $servicesRecovered = [bool]$serviceRecovery.success
             $serviceRecoveryError = [string]$serviceRecovery.error
+            $localReady = [bool]$serviceRecovery.localReady
+            if ($serviceRecovery.localFatal) {
+                $runtimeFailure = $true
+                throw "Local DevSpace runtime failed before commit: $serviceRecoveryError"
+            }
             if (-not $servicesRecovered) {
                 Write-UpdateLog "Program files were updated successfully, but post-update service recovery is incomplete: $serviceRecoveryError"
             }
@@ -2448,6 +2596,9 @@ function Apply-StagedUpdate {
             $uiStartError = $_.Exception.Message
             Write-UpdateLog "Update completed, but the control center could not be started automatically: $uiStartError"
         }
+        # Once cleanup can consume the backup, reporting failures must never
+        # send us into the rollback path and delete the installed files.
+        $committed = $true
         Remove-TransientUpdateTask
         Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
@@ -2466,6 +2617,9 @@ function Apply-StagedUpdate {
             appliedAt = (Get-Date).ToUniversalTime().ToString("o")
             tasks = $taskOutput
             services = $startOutput
+            runtimeVerified = $runtimeVerified
+            localServiceReady = $localReady
+            localServiceWasRunning = $localWasRunning
             servicesRecovered = $servicesRecovered
             serviceRecoveryError = $serviceRecoveryError
             uiStarted = $uiStarted
@@ -2494,6 +2648,7 @@ function Apply-StagedUpdate {
         Write-UpdateProgress -Phase "completed" -Message $completionMessage
         return $result
     } catch {
+        if ($committed) { throw }
         $originalError = $_
         $message = $originalError.Exception.Message
         Write-UpdateLog "Update apply failed; restoring previous version: $message"
@@ -2511,6 +2666,20 @@ function Apply-StagedUpdate {
                 [void]$rollbackErrors.Add("Unable to remove partially applied path ${name}: $($_.Exception.Message)")
             }
         }
+        # Do not recreate the same shadow in reverse while rolling back a
+        # newly introduced nested dependency. Never remove a nonempty tree,
+        # a junction, or a directory that existed before this transaction.
+        foreach ($folder in @($newModuleDirectories | Sort-Object Length -Descending)) {
+            try {
+                if (-not [IO.Directory]::Exists($folder)) { continue }
+                if ([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if ([IO.Directory]::GetFileSystemEntries($folder).Length -eq 0) {
+                    [IO.Directory]::Delete($folder, $false)
+                }
+            } catch {
+                [void]$rollbackErrors.Add("Unable to prune newly created directory $folder after rollback: $($_.Exception.Message)")
+            }
+        }
         foreach ($name in $movedOld) {
             $source = Join-Path $backup $name
             try {
@@ -2519,7 +2688,21 @@ function Apply-StagedUpdate {
                 }
                 $destination = Join-Path $Root $name
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-                Move-Item -LiteralPath $source -Destination $destination -Force -ErrorAction Stop
+                if ($runtimeFailure) {
+                    # Retain a usable copy for manual recovery even after
+                    # the previous version restarts. Full payload trees can
+                    # contain paths too long for Copy-Item on PowerShell 5.1.
+                    if (Test-Path -LiteralPath $source -PathType Container) {
+                        if (Test-Path -LiteralPath $destination) { throw "Previous target directory is still occupied." }
+                        $copy = Join-Path $env:SystemRoot "System32\robocopy.exe"
+                        & $copy $source $destination /E /COPY:DAT /SL /SJ /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+                        if ($LASTEXITCODE -ge 8) { throw "Previous directory could not be copied (robocopy exit $LASTEXITCODE)." }
+                    } else {
+                        [IO.File]::Copy((ConvertTo-ExtendedLengthPath $source), (ConvertTo-ExtendedLengthPath $destination), $true)
+                    }
+                } else {
+                    Move-Item -LiteralPath $source -Destination $destination -Force -ErrorAction Stop
+                }
             } catch {
                 [void]$rollbackErrors.Add("Unable to restore ${name}: $($_.Exception.Message)")
             }
@@ -2551,6 +2734,10 @@ function Apply-StagedUpdate {
             failedAt = (Get-Date).ToUniversalTime().ToString("o")
             error = $message
             rolledBack = $filesRestored
+            runtimeFailure = $runtimeFailure
+            runtimeVerified = $runtimeVerified
+            localServiceWasRunning = $localWasRunning
+            backupRetained = [bool]($runtimeFailure -and (Test-Path -LiteralPath $backup))
             servicesRecovered = $servicesRecovered
             serviceRecoveryError = $serviceRecoveryError
             uiStarted = $rollbackUiStarted

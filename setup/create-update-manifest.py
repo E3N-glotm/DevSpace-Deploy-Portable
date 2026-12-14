@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import struct
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,6 +42,47 @@ def read_blockmap_metadata(path: Path) -> dict[str, object]:
         "headerCompressedSize": compressed_size,
         "headerRawSize": raw_size,
         "headerSha256": hashlib.sha256(compressed_header).hexdigest(),
+    }
+
+
+def updater_repair_asset(path: Path, archive: Path, version: str, repository: str) -> dict[str, object]:
+    """Bind the manual recovery asset without treating it as an app delta."""
+    name = f"DevSpacePortable-Updater-Repair-{version}.zip"
+    if path.name != name or not path.is_file():
+        raise SystemExit(f"Expected updater repair ZIP: {name}")
+    with zipfile.ZipFile(path) as repair, zipfile.ZipFile(archive) as release:
+        names = repair.namelist()
+        if len(names) != len({item.casefold() for item in names}):
+            raise SystemExit("Duplicate updater repair ZIP entries.")
+        metadata = json.loads(repair.read("repair-manifest.json"))
+        files = metadata.get("files", [])
+        if metadata.get("formatVersion") != 1 or metadata.get("targetUpdater") != version or not files:
+            raise SystemExit("Updater repair target does not match release version.")
+        expected = {"repair-manifest.json", "Repair-Updater.cmd", "Repair-Updater.ps1", "README.txt"}
+        required = {"Update.exe", "setup/portable-updater.ps1", "setup/blockmap-plan.cjs", "setup/blockmap-updater.cjs"}
+        if version == "1.2.3":
+            required.add("setup/prune-obsolete-modules.cjs")
+        if {entry["path"] for entry in files} != required:
+            raise SystemExit("Unexpected updater repair payload set.")
+        for entry in files:
+            rel = entry["path"]
+            key = "payload/" + rel
+            if key in expected:
+                raise SystemExit(f"Duplicate updater repair path: {rel}")
+            expected.add(key)
+            payload = repair.read(key)
+            if (hashlib.sha256(payload).hexdigest() != entry["sha256"]
+                    or payload != release.read("DevSpacePortable/" + rel)):
+                raise SystemExit(f"Updater repair payload differs from release: {rel}")
+        if (set(names) != expected
+                or repair.read("Repair-Updater.ps1") != release.read("DevSpacePortable/setup/repair-updater.ps1")):
+            raise SystemExit("Invalid updater repair ZIP layout or script.")
+    return {
+        "name": name,
+        "targetVersion": version,
+        "size": path.stat().st_size,
+        "sha256": sha256_file(path),
+        "downloadUrl": f"https://github.com/{repository}/releases/download/v{version}/{name}",
     }
 
 
@@ -115,6 +157,7 @@ def main() -> int:
     parser.add_argument("--incremental", action="append", default=[])
     parser.add_argument("--blockmap")
     parser.add_argument("--rescue", action="append", default=[])
+    parser.add_argument("--updater-repair", help="Optional manual updater-only recovery ZIP, not an update edge.")
     parser.add_argument("--carry-forward-manifest")
     parser.add_argument("--channel", default="stable", choices=("stable", "beta", "nightly"))
     args = parser.parse_args()
@@ -134,6 +177,10 @@ def main() -> int:
     if not archive.is_file():
         raise SystemExit(f"Release ZIP not found: {archive}")
 
+    if release_metadata.get("updaterRepairAsset") and not args.updater_repair:
+        raise SystemExit("Release metadata declares an updater repair asset; --updater-repair is required.")
+    repair = (updater_repair_asset(Path(args.updater_repair).resolve(), archive, version, args.repository)
+              if args.updater_repair else None)
     digest = sha256_file(archive)
     asset_name = archive.name
     incremental_assets = []
@@ -230,6 +277,8 @@ def main() -> int:
         "releaseNotes": f"docs/releases/HOTFIX-{version}.md",
     }
 
+    if repair:
+        manifest["updaterRepairAsset"] = repair
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
     (OUTPUT_DIRECTORY / "update-manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -241,6 +290,8 @@ def main() -> int:
         checksum_lines.append(f"{blockmap_asset['sha256']}  {blockmap_asset['name']}\n")
     checksum_lines.extend(f"{item['sha256']}  {item['name']}\n" for item in incremental_assets)
     checksum_lines.extend(f"{item['sha256']}  {item['name']}\n" for item in rescue_assets)
+    if repair:
+        checksum_lines.append(f"{repair['sha256']}  {repair['name']}\n")
     (OUTPUT_DIRECTORY / "SHA256SUMS-release.txt").write_text(
         "".join(checksum_lines),
         encoding="utf-8",
