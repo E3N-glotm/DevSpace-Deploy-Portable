@@ -4,6 +4,7 @@ const fs=require("node:fs");
 const path=require("node:path");
 const os=require("node:os");
 const dgram=require("node:dgram");
+const {loadCriticalJson}=require("./critical-config-json.cjs");
 
 function privateIpv4(host) {
   if(net.isIP(host)!==4)return false;
@@ -52,9 +53,17 @@ function validateLanSettings(settings) {
   return {formatVersion:1,enabled,port,bindHost:bindHosts[0],bindHosts};
 }
 function agentNetworkPath(root){return path.join(process.env.DEVSPACE_PORTABLE_CONFIG_DIR||path.join(root,"data","config"),"agent-network.json");}
+function validCriticalNetwork(value){
+  if(!value||typeof value!=="object"||Array.isArray(value)||
+     value.formatVersion!==1||typeof value.enabled!=="boolean")return false;
+  try{
+    const normalized=validateLanSettings(value);
+    return normalized.enabled===value.enabled&&normalized.port===value.port;
+  }catch{return false;}
+}
 function readAgentNetwork(root) {
-  try {return validateLanSettings(JSON.parse(fs.readFileSync(agentNetworkPath(root),"utf8")));}
-  catch(error){if(error.code==="ENOENT")return validateLanSettings({});throw error;}
+  return validateLanSettings(loadCriticalJson(agentNetworkPath(root),validCriticalNetwork,
+    validateLanSettings({})));
 }
 
 function prepareLanBindings(previousSettings,address) {
@@ -140,5 +149,5 @@ async function resolveLanControllerAddress(host,port=22,interfaces=os.networkInt
   }catch{}
   return lanControllerAddress(host,interfaces,preferred);
 }
-module.exports={privateIpv4,validateAgentUrl,validateLanSettings,agentNetworkPath,readAgentNetwork,
+module.exports={validCriticalNetwork,privateIpv4,validateAgentUrl,validateLanSettings,agentNetworkPath,readAgentNetwork,
   prepareLanBindings,reconcileLanBindings,resolveRecoveryLanAddress,lanAgentEndpointEnabled,lanControllerAddress,resolveLanControllerAddress};

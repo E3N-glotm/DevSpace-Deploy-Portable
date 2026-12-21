@@ -38,3 +38,8 @@ DevSpace 本地 MCP 默认监听 `127.0.0.1:7676`。公网接入使用已经配�
 使用问题与功能建议可提交到 [GitHub Issues](https://github.com/E3N-glotm/DevSpace-Deploy-Portable/issues)。漏洞请按 [安全政策](SECURITY.md) 私下报告。
 
 Portable 集成代码采用 [MIT 许可证](LICENSE)。上游软件和运行时组件遵循各自许可证，详见 [第三方许可说明](THIRD-PARTY-NOTICES.md)。
+
+
+## 1.2.4 dev2 配置持久化增强
+
+参见 docs/releases/DEV-1.2.4-dev2.md。本开发预览版不会自动替换 Live 或远端 Agent。

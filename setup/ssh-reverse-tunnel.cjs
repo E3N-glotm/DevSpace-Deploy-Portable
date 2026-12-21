@@ -9,6 +9,7 @@ const cp=require("node:child_process");
 const {remoteSshAdminFactory}=require("./remote-ssh-admin.cjs");
 const {privateIpv4,validateAgentUrl}=require("./agent-network.cjs");
 const {readRuntimeJson}=require("./runtime-json.cjs");
+const {loadCriticalJson,writeCriticalJson}=require("./critical-config-json.cjs");
 
 function keyId(key) {
   if(typeof key!=="string"||!key||key.length>300)throw new Error("SSH reverse profile key is invalid.");
@@ -31,7 +32,27 @@ function atomicJson(file,value) {
   fs.writeFileSync(next,JSON.stringify(value,null,2)+"\n",{mode:0o600});
   fs.renameSync(next,file);
 }
-function entries(root){return readJson(locations(root).config,{formatVersion:1,tunnels:{}});}
+function validateTunnelStore(value){
+  if(!value||typeof value!=="object"||Array.isArray(value)||value.formatVersion!==1||
+     !value.tunnels||typeof value.tunnels!=="object"||Array.isArray(value.tunnels)||
+     Object.keys(value.tunnels).length>64)return false;
+  const ports=new Set();
+  for(const [key,spec] of Object.entries(value.tunnels)){
+    if(!spec||spec.key!==key||typeof spec.enabled!=="boolean")return false;
+    try{
+      const valid=validateSpec(spec);
+      if(valid.serverUrl!==spec.serverUrl||ports.has(valid.remotePort))return false;
+      ports.add(valid.remotePort);
+    }catch{return false;}
+  }
+  return true;
+}
+function entries(root){
+  return loadCriticalJson(locations(root).config,validateTunnelStore,{formatVersion:1,tunnels:{}});
+}
+function storeConfig(root,value){
+  return writeCriticalJson(locations(root).config,value,validateTunnelStore);
+}
 function validateSpec(spec) {
   const key=String(spec?.key||"");
   keyId(key);
@@ -96,7 +117,7 @@ function writeEntry(root,spec) {
   const config=entries(root);
   if(!config.tunnels||typeof config.tunnels!=="object")config.tunnels={};
   config.tunnels[normalized.key]=normalized;
-  atomicJson(locations(root).config,config);
+  storeConfig(root,config);
   return normalized;
 }
 function spawnSupervisor(root,key) {
@@ -117,7 +138,7 @@ async function stopTunnel(root,key,{disable=false,timeoutMs=7000}={}) {
   const config=entries(root);
   if(disable&&config.tunnels?.[key]){
     config.tunnels[key].enabled=false;
-    atomicJson(locations(root).config,config);
+    storeConfig(root,config);
   }
   fs.mkdirSync(locations(root).run,{recursive:true});
   fs.writeFileSync(stopPath(root,key),"stop\n",{mode:0o600});

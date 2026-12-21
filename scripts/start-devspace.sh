@@ -18,7 +18,7 @@ export PATH="$ROOT/runtime/node:$ROOT/runtime/git/cmd:/usr/bin:/bin:$PATH"
 export DEVSPACE_CONFIG_DIR="$CONFIG_DIR_WIN"
 export DEVSPACE_PID_FILE="$PID_FILE_WIN"
 export DEVSPACE_PORTABLE_ROOT="$ROOT_WIN"
-export DEVSPACE_PORTABLE_VERSION="1.2.3"
+export DEVSPACE_PORTABLE_VERSION="1.2.4"
 export DEVSPACE_TRUST_PROXY=1
 TOOL_MODE="$("$NODE_EXE" "$MANAGER_FILE" get toolMode 2>/dev/null || true)"
 case "$TOOL_MODE" in

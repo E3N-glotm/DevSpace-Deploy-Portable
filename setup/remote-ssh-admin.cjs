@@ -7,6 +7,7 @@ const crypto = require("node:crypto");
 const cp = require("node:child_process");
 const {validateAgentUrl} = require("./agent-network.cjs");
 const {selectSshRoute,normalizePreference,adapters}=require("./ssh-network-route.cjs");
+const {loadCriticalJson,writeCriticalJson}=require("./critical-config-json.cjs");
 
 // The desktop manager reads SQLite in a separate process, not the live
 // RemoteAgentManager's in-memory socket set. Consequently an actually
@@ -39,14 +40,27 @@ function remoteSshAdminFactory({root, readJson, writeJson, restrictAcl, remoteAd
     privateKeyPath:String(pick(p,"PrivateKeyPath","privateKeyPath")),
     networkInterface:String(pick(p,"NetworkInterface","networkInterface")),
   });
+  function validProfileStore(data){
+    if(!data||typeof data!=="object"||Array.isArray(data))return false;
+    const entries=data.Profiles??data.profiles;
+    if(!Array.isArray(entries)||entries.length>128)return false;
+    const seen=new Set();
+    for(const p of entries){
+      const key=pick(p,"Key","key");
+      const host=pick(p,"Host","host"),port=Number(pick(p,"Port","port",22));
+      if(typeof key!=="string"||key.length<1||key.length>300||
+         typeof host!=="string"||host.length<1||host.length>253||
+         !Number.isInteger(port)||port<1||port>65535||seen.has(key))return false;
+      seen.add(key);
+    }
+    return true;
+  }
   function store() {
-    const raw=readJson(profilesPath,{Profiles:[]});
+    const raw=loadCriticalJson(profilesPath,validProfileStore,{Profiles:[]},{restrict:restrictAcl});
     return {Profiles:Array.isArray(raw.Profiles)?raw.Profiles:Array.isArray(raw.profiles)?raw.profiles:[]};
   }
   function persist(data) {
-    fs.mkdirSync(path.dirname(profilesPath),{recursive:true});
-    writeJson(profilesPath,data);
-    restrictAcl(profilesPath);
+    writeCriticalJson(profilesPath,data,validProfileStore,{restrict:restrictAcl});
   }
   function endpoint(p) {
     const host=String(p.host||"").trim(),userName=String(p.userName||"").trim();

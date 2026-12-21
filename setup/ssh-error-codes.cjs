@@ -3,6 +3,8 @@
 // Only stable categorical codes cross the Electron IPC boundary. Never send
 // OpenSSH stderr, enrollment output, host names, credentials or paths there.
 const patterns = [
+  ["CONFIG_CORRUPT", /SSH_CONFIG_CORRUPT/],
+  ["CONFIG_CONCURRENT_CHANGE", /SSH_CONFIG_CONCURRENT_CHANGE/],
   ["RECOVERY_IN_PROGRESS", /SSH_RECOVERY_IN_PROGRESS/],
   ["AGENT_CONFIG_ROLLBACK_FAILED", /SSH_AGENT_CONFIG_ROLLBACK_FAILED/],
   ["HOST_KEY_CHANGED", /REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|POSSIBLE DNS SPOOFING|Offending .*known_hosts/i],

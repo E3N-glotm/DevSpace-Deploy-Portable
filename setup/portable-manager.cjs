@@ -83,8 +83,8 @@ const TASK_MCP = "DevSpace Portable MCP Server";
 const TASK_TUNNEL = "DevSpace Portable Tunnel";
 const LEGACY_TASK_NGROK = "DevSpace Portable ngrok Tunnel";
 const LOCAL_RESTART_TASK_PREFIX = "DevSpace Portable Local Restart ";
-const PORTABLE_VERSION = "1.2.3";
-const PORTABLE_DEV_ITERATION = "";
+const PORTABLE_VERSION = "1.2.4";
+const PORTABLE_DEV_ITERATION = "dev2";
 const PORTABLE_DISPLAY_VERSION = PORTABLE_DEV_ITERATION
   ? `${PORTABLE_VERSION} ${PORTABLE_DEV_ITERATION}`
   : PORTABLE_VERSION;
@@ -378,6 +378,12 @@ function writeAtomic(file, content, encoding = "utf8") {
 }
 
 function writeJson(file, value) {
+  // Explicit scope: the Agent gateway's persistent network configuration.
+  if (path.resolve(file)===path.resolve(agentNetworkPath(ROOT))) {
+    const {writeCriticalJson}=require("./critical-config-json.cjs");
+    const {validCriticalNetwork}=require("./agent-network.cjs");
+    return writeCriticalJson(file,value,validCriticalNetwork);
+  }
   writeAtomic(file, JSON.stringify(value, null, 2) + "\n");
 }
 
