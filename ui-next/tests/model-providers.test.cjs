@@ -33,6 +33,46 @@ function json(data,status=200) {return {
   text:async()=>JSON.stringify(data),
 };}
 
+test('custom HTTPS prefix survives save, reload, discovery and both probe protocols',async()=>{
+  const base='https://opencode.ai/inference/go/openai/v1';
+  const calls=[];
+  const fetchImpl=async(url,opts)=>{
+    calls.push([opts.method,url,opts.headers.Authorization,opts.redirect]);
+    return json({data:[{id:'code-model'}],choices:[{message:{content:'OK'}}],output:[]});
+  };
+  const f=fixture(fetchImpl);
+  try{
+    const saved=f.service.save(input({type:'custom',baseUrl:base+'/',apiKey:'fixture-only'}));
+    assert.equal(saved.baseUrl,base);
+    assert.equal(saved.apiKey,undefined);
+    const reloaded=createModelProviderService({root:f.root,cryptoService:f.cryptoService,
+      credentialVault:f.credentialVault,fetchImpl});
+    assert.deepEqual((await reloaded.discover(saved.id)).models,['code-model']);
+    assert.equal((await reloaded.probe(saved.id)).connected,true);
+    reloaded.save({...saved,api:'responses'});
+    assert.equal((await reloaded.probe(saved.id)).connected,true);
+    assert.deepEqual(calls,['models','chat/completions','responses'].map((suffix,i)=>
+      [i?'POST':'GET',base+'/'+suffix,'Bearer fixture-only','error']));
+  }finally{f.cleanup();}
+});
+
+test('custom base paths preserve case and reject ambiguous paths and full endpoints',()=>{
+  const origin='https://gateway.example:8443';
+  for(const path of ['','/','/v1','/api/v1','/tenant-A/Team_2.open~ai/v1','/proxy/openai']){
+    assert.equal(normalizeUrl(origin+path+'/', 'custom',true),
+      origin+(path.length>1?path:'/v1'));
+  }
+  for(const path of ['/a/../v1','/./v1','/a//b','/a%2Fb/v1','/%2e%2e/v1','/a\\b/v1',
+      '/v1?','/v1#','/a\tb/v1','/v1?token=x','/v1#abc','/v1/models','/v1/chat/completions/',
+      '/v1/responses','/a b/v1','/a%252fb']){
+    assert.throws(()=>normalizeUrl(origin+path,'custom',true));
+  }
+  for(const url of ['https://user:pass@host/v1','http://localhost/v1','https:///host/v1'])
+    assert.throws(()=>normalizeUrl(url,'custom',true));
+  for(const type of ['ollama','vllm','deepseek'])
+    assert.throws(()=>normalizeUrl(origin+'/gateway/v1',type,false));
+});
+
 test('saved models retain creation order across edits, toggles and reload',()=>{
   const f=fixture();
   try{

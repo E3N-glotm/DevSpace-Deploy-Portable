@@ -1,7 +1,7 @@
 {
   "formatVersion": 2,
   "release": "DevSpacePortable-Windows-x64-1.2.4",
-  "builtAt": "2026-12-21T15:56:42+08:00",
+  "builtAt": "2026-12-23T22:20:32+08:00",
   "platform": "win32-x64",
   "releaseMetadata": {
     "requiresToolSchemaRefresh": true,
@@ -48,9 +48,10 @@
     "criticalConfigDualGenerationSnapshots": true,
     "criticalConfigFsyncAndAtomicRename": true,
     "criticalConfigFailClosed": true,
-    "sshConfigCorruptDiagnostic": true
+    "sshConfigCorruptDiagnostic": true,
+    "customOpenAiBasePath": true
   },
-  "displayVersion": "1.2.4 dev2",
+  "displayVersion": "1.2.4 dev3",
   "runtime": {
     "node": "24.18.1",
     "gitForWindows": "2.51.2.windows.1",
@@ -650,13 +651,13 @@
     "app/node_modules/@waishnav/devspace/dist/ui/assets/continuation-coordinator.js.sha256": "7fc5888e1db98312194f7a8f31a4fd74b2438d689f042baab10482b052ef6a49",
     "app/node_modules/@waishnav/devspace/dist/ui/assets/continuation-guard.js.sha256": "bbda61fe239f34fb3037c55588f10b2bccc0554f16371be2dcb583ffec27814a",
     "app/node_modules/@waishnav/devspace/dist/ui/assets/runtime-enhancements.css.sha256": "a036708e820b58f75cdb6211066a875ae1382e8d8a7cbfb127283965d88b91cf",
-    "app/node_modules/@waishnav/devspace/dist/ui/assets/runtime-enhancements.js.sha256": "c4e68b67430168dfe9883d8b73f29c32e252d3143de442443942f2aa18a7bcad",
+    "app/node_modules/@waishnav/devspace/dist/ui/assets/runtime-enhancements.js.sha256": "3763dfe8d0117bfd03c56ab6daf217a06e63d88ec0776fdfe456dfdebb1a5b60",
     "app/node_modules/@waishnav/devspace/dist/ui/assets/runtime-timeline.css.sha256": "619ba8244f3f4fb8e7635224781b1a0afc625a6fea8bd6a3140919a1fb46a80f",
     "app/node_modules/@waishnav/devspace/dist/ui/assets/session-review.css.sha256": "43bcb84871dc9bb00cd51b65b3ac18cb43743c40b7e2a3893bf5041923a3acd4",
     "app/node_modules/@waishnav/devspace/dist/ui/workspace-app.html.sha256": "e0691df3d98dd167b70555fe3431e683730f19910dada7f380968cc2fecdf33b",
     "app/node_modules/@waishnav/devspace/dist/workspace-store.js.sha256": "0c465194a343c63dcf66976295890e21a95955960f7dd821ba3620d25b44afe0",
     "app/node_modules/@waishnav/devspace/dist/workspaces.js.sha256": "d8c511e8311cfc34b54e1af34fc0450f96cd07c5433acd393af49c43122f3815",
-    "app/package-lock.json.sha256": "f59deebc6512bcf5e922d94439f23bc73501cbb0683ff5bf3927bfc40763e1b7",
+    "app/package-lock.json.sha256": "9caeb46ecbc722344bc4e02373b051079f9c83d83b860a3cec39380066f2d0e0",
     "app/package.json.sha256": "e8fd3ab6369e952a8ca98adf045de2e01b670dae06d75ea099c348127d7563d6",
     "app/plugin-admin.mjs.sha256": "33941a87c72221008b67cb2229cfbd9225bf5035ef52e75897f06953f8b50136",
     "app/plugin-dispatcher.mjs.sha256": "e2389bb5b07947b0f0a8699b5784d3bbf4ec24d4a8d91a8286634e30ff14a87c",
@@ -776,14 +777,14 @@
     "docs/releases/HOTFIX-1.1.7.md.sha256": "ff933198773788193d73d87f861d7abaabd0b3299f6e87090c049b7d5589899e",
     "docs/releases/HOTFIX-1.1.8.md.sha256": "6cf9c3997017b030d57ff095c87aaf0b5299c24c141fe42f015a7ec00bd71f09",
     "docs/releases/HOTFIX-1.1.9.md.sha256": "0bb546acfafaa0ea69d83790eb95a6bea2f113b936cb5116ec7968ad58da218e",
-    "packages/waishnav-devspace-1.0.7.tgz.sha256": "778d5108854ee0199a11cd39b52e9f2fa44a885ca48e7dbf11eb05a762547a73",
+    "packages/waishnav-devspace-1.0.7.tgz.sha256": "3956dd7490c061089763e1bbaa627abc14de4fdfa2ffed4cc426e9356cea304f",
     "runtime/node/node.exe.sha256": "ac51903c4c111815d52280b1fdcc8da067cbb37e2fe1a765097b85c3292c8582",
     "scripts/bootstrap-dev.ps1.sha256": "cdb31440e4f389e67d7e2ab51efcdd0fb8110980b24e4489dc488198ae3decd5",
     "scripts/hydrate-runtime-from-release.ps1.sha256": "84052dc514b0e25d2915851fd8aeb5132e449867fc4753bdfd9cb006c10d0fd0",
     "scripts/pack-devspace-core.mjs.sha256": "f10359ddc0dd7162c01ffd6fdc0f14dbadfb7f19dd9593a16c0c52e0af7c48ba",
     "scripts/pack-devspace-core.py.sha256": "be1cdacc75ea78fef74827bda58dbe63b4a9a39fa13ac92faedb17bf5c53ede5",
     "scripts/publish-github-release.ps1.sha256": "e23bb2b21c5c0c2b5597f346850e62484589c2fc52a2214424da31e5c70592a1",
-    "scripts/start-devspace.sh.sha256": "e798afac0350bc93337184b8ccf4ea78b39cc1a1b289b68c50940cf7a5bb41f9",
+    "scripts/start-devspace.sh.sha256": "2f453182e08b2968bb2c4c6f6ecd569733b250d523c2c4dde7e4a5248e1e1631",
     "scripts/start-tunnel.cmd.sha256": "7f46d9acf63e632fff252d6302a4aa28a7dd23d355f3b4d4ac14bf78199178c9",
     "scripts/start-tunnel.sh.sha256": "1065b667659a26560dd2c7c108b63cc68f511a08ee6305623abd51e6408c2b87",
     "scripts/test-source.ps1.sha256": "60016f4bca2bf70117b0a59f548cb58df8c29511edd6c019735ad55237d72e6f",
@@ -824,7 +825,7 @@
     "setup/permission-rules.example.json.sha256": "e4dd0625758878e3eb2e765685bfc8afdf245406210e9fc5a017f962d045928e",
     "setup/plugin-example/manifest.json.sha256": "6215f2797419c9f7f5fa56d379a00feedf6f76f6be950256c7c01a0b42d57532",
     "setup/plugin-example/skills/devspace-plugin-example/SKILL.md.sha256": "61a7c337049279b530fa63e65f25e415e22acacb0c48ba00b4753608e08518c0",
-    "setup/portable-manager.cjs.sha256": "e6c3229b6931fb9e205c89c03c0011f90d7c1068076c98e04f33e507d31e67a0",
+    "setup/portable-manager.cjs.sha256": "057c0ac4af70f91a756559e3f3e7d336a61984d6e467fe3c92e91ce7fbb05fbe",
     "setup/portable-updater.ps1.sha256": "cec5784f503da53bc5ef94e1e3d9a86c425a12e7146a43bff554b8d26d7dd81b",
     "setup/remote-ssh-admin.cjs.sha256": "69b7c68d2df2de66fe0d071d24f6d7229a57912f5da6a9f59e7f31a26b415e1f",
     "setup/ssh-error-codes.cjs.sha256": "92676f1b49c82ab7c640ed148f27ecb3569f6305f3d756307f1d5ac9abce9234",
@@ -887,7 +888,7 @@
     "ui-next/dist/index.html.sha256": "9316fcafda076d7b662f298a967e7b92d19fd4248e6c7cb75c63987b99f5f2cf",
     "ui-next/electron/agent-runtime-client.cjs.sha256": "b82552ee1be3f9de58da5e3a5c0003c0fda50e66c957d709703fef68d65c0150",
     "ui-next/electron/main.cjs.sha256": "d2cb6e508e4591b37956fc1cc0c359a815e6cafbbf9f475ad4c14fe353d243fe",
-    "ui-next/electron/model-providers.cjs.sha256": "22e331ec9aae6fd16363d6f79c1fb987a067dd34b404a097a84bdbd4e5088d69",
+    "ui-next/electron/model-providers.cjs.sha256": "54b62aa3d8b42e6468483e68773475339ed621dfe6113783292be881543b08c2",
     "ui-next/electron/preload.cjs.sha256": "aed9f42ca640125dbcc2c8863cf5a2eab75296880579f951a6b7138496b3c8e3",
     "ui-next/electron/update-status.cjs.sha256": "aabcebd0c0e5b8c645cbfe76417f6d6eb7e39ed7946d54c4b1e6230ca37a4c8e",
     "ui-next/package.json.sha256": "9c94fdcbd6019106873454bc333c2f462dac0ec17fa1d20d89cffa7953ae0170",
@@ -910,7 +911,7 @@
     "setup/test-dev5-ssh-migration.mjs.sha256": "542d497594bc3838486692166d2873093c9a970ed62fff896a2e8218453e58c1",
     "docs/releases/DEV-1.1.70-dev5.md.sha256": "b816f6ade9ab6201e5d89ff4ae14a948cfdb9d6c1bc7f1b673f85403f64344e0",
     "ui-next/dist/assets/index-BwcLItAa.css.sha256": "47d7018416c9ad780e5d065918303f1e26fa1fca36506d082f7a6751cd456ac1",
-    "app/node_modules/.package-lock.json.sha256": "beb2d8e5c0320efe51cdc5e3954b41aac25657dae095630e73c6eb25e6fef0b7",
+    "app/node_modules/.package-lock.json.sha256": "1e993c1f338e5cf9b2e9239f1f2415cc52c4b58b89657460f3725f9cd97f897b",
     "ui-next/package-lock.json.sha256": "786a83575508b5330f21c13ba0dddc0ba678a61f39608d7fb85124f3cca12f2a",
     "vendor/waishnav-devspace/dist/ui/assets/runtime-enhancements.js.sha256": "189c5a1e6bbbe45d56698bb4ed026634caf16cfe0a68c32b7a013ee5af4b58a6",
     "setup/agent-network.cjs.sha256": "31a34e99aa318fe78dd806f3043a9ab7a3def52fac9a84c04736b2f1b5173c3d",
@@ -957,7 +958,7 @@
     "setup/open-webui/test_devspace_oauth_recovery_v2.py.sha256": "75570bc0979988ec224ec68e4f3d1576dd488b77acec6edff81499c650fa9a5c",
     "vendor/waishnav-devspace/dist/oauth-store.js.sha256": "4d40f66d901d72c7756c552b1aa930283eb52983e37c6c6b8eaafc2598fbd08e",
     "setup/build-stable-1.2.0.py.sha256": "c123c85749848a387b38dcaaca9ce13843a6104db265f5b3be1d413871f04b18",
-    "README.md.sha256": "a5a25771c867848c81d6d7efbe09f639b87469139bf86b638771b9708be948a5",
+    "README.md.sha256": "a0d6bbe0be486a89e903f252af20445c104685bf9f5fd6ce1a45dae5fa6e1602",
     "docs/releases/HOTFIX-1.2.0.md.sha256": "cdcac0da10b8dacf3265cef9b1b5cea264a7437679a7beb640e1643f1cd6ecad",
     "package.json.sha256": "134f81385a55277d8aceba47e9fc5dcf7333d2409eb4720086422c3b3c004ca0",
     "vendor/waishnav-devspace/dist/capabilities.js.sha256": "ebda880dc3562d09f21658fe09fb5ddffeb8a29dd73bd2ee50d8255f20adc9f1",
@@ -986,7 +987,9 @@
     "setup/build-dev-1.2.4-dev2.py.sha256": "9681adacd0ddde52f03de333faa469e70cd73bddc38d88b2fc06e7c4518267fc",
     "setup/critical-config-json.cjs.sha256": "978438c63cd69229c820d39aa1a30027987c8c1473bf342ce8e8f289acbbb619",
     "setup/test-critical-config.cjs.sha256": "e7eaf99f40eb08de422a5bd342ca0fa69935e5a72072c0eddbdf4b874dda51d3",
-    "docs/releases/DEV-1.2.4-dev2.md.sha256": "d330aba780d8790bfaeab75f27a338ebbb232c58b25eb246875faf78af67651c"
+    "docs/releases/DEV-1.2.4-dev2.md.sha256": "d330aba780d8790bfaeab75f27a338ebbb232c58b25eb246875faf78af67651c",
+    "setup/build-dev-1.2.4-dev3.py.sha256": "4db774747e04216f4a9d05648cfb0e39b25418dd5564127f854ad8a20606e0e9",
+    "docs/releases/DEV-1.2.4-dev3.md.sha256": "d7530594eb4b01d6aa7df270e0001e3bd7233c38495484d7dc2b792b4e779811"
   },
   "policy": {
     "subagentsEnabled": false,
@@ -1003,7 +1006,7 @@
   },
   "development": {
     "channel": "dev",
-    "iteration": 2,
-    "label": "dev2"
+    "iteration": 3,
+    "label": "dev3"
   }
 }

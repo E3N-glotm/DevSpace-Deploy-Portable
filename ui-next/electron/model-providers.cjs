@@ -43,9 +43,21 @@ function normalizeUrl(value,type,hasKey) {
       throw Error('带 API Key 的远程服务必须使用 HTTPS');
   }
   const pathname=url.pathname.replace(/\/+$/,'');
-  if(pathname && pathname!=='/v1' && pathname!=='/api/v1')
+  if(type==='custom'){
+    // Check the original input before WHATWG URL silently collapses dot
+    // segments and backslashes. Do not redirect credentials to a different path.
+    const raw=value.trim();
+    const parts=/^https:\/\/([^/?#\\@]+)(\/[^?#\\]*)?$/i.exec(raw);
+    const original=(parts?.[2]||'').replace(/\/+$/,'');
+    if(!parts || /[\u0000-\u0020\u007f]/.test(raw) || original!==pathname ||
+       (pathname && pathname.slice(1).split('/').some(segment=>
+         !/^[A-Za-z0-9._~-]+$/.test(segment) || segment==='.' || segment==='..')))
+      throw Error('自定义 API Base URL 路径无效，请使用 HTTPS 地址和普通路径段，如 /gateway/openai/v1');
+    if(/\/(?:models|chat\/completions|responses)$/i.test(pathname))
+      throw Error('请填写 API Base URL，去掉末尾的 /models、/chat/completions 或 /responses');
+  }else if(pathname && pathname!=='/v1' && pathname!=='/api/v1')
     throw Error('API Base URL 只允许主机根路径或 /v1、/api/v1');
-  return url.origin + (pathname && pathname!=='/'?pathname:'/v1');
+  return url.origin + (pathname||'/v1');
 }
 
 function validate(input,{hasKey=false}={}){

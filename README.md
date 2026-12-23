@@ -40,6 +40,10 @@ DevSpace 本地 MCP 默认监听 `127.0.0.1:7676`。公网接入使用已经配�
 Portable 集成代码采用 [MIT 许可证](LICENSE)。上游软件和运行时组件遵循各自许可证，详见 [第三方许可说明](THIRD-PARTY-NOTICES.md)。
 
 
+## 1.2.4 dev3 自定义模型 API 地址修复
+
+自定义 OpenAI 兼容 API 支持多级 HTTPS 路径。详见 [dev3 说明](docs/releases/DEV-1.2.4-dev3.md)。
+
 ## 1.2.4 dev2 配置持久化增强
 
 参见 docs/releases/DEV-1.2.4-dev2.md。本开发预览版不会自动替换 Live 或远端 Agent。

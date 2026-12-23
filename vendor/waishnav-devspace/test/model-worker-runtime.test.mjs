@@ -90,6 +90,26 @@ function response(payload) {
     return {ok:true,status:200,headers:{get:()=>null},text:async()=>JSON.stringify(payload)};
 }
 
+test("Worker preserves the custom provider prefix saved by Electron",async()=>{
+    const baseUrl="https://opencode.ai/inference/go/openai/v1";
+    const calls=[];
+    const f=prepare({fetchOverride:(url,opts)=>{
+        calls.push([url,opts.headers.Authorization]);
+        return response({choices:[{message:{role:"assistant",content:"OK"}}]});
+    }});
+    try{
+        const {createModelProviderService}=createRequire(import.meta.url)("../../../ui-next/electron/model-providers.cjs");
+        const service=createModelProviderService({root:f.root,
+            cryptoService:{isEncryptionAvailable:()=>true,encryptString:()=>Buffer.from("test"),decryptString:()=>"test"},
+            credentialVault:{encryptString:()=>"DPAPI_CIPHERTEXT"}});
+        service.save({...service.list()[0],type:"custom",baseUrl:baseUrl+"/",apiKey:"test-only"});
+        const task=f.runtime.delegate({workspaceId:"ws_test",modelId:"qwen_worker",instruction:"Check the output"});
+        const result=await eventually(()=>f.runtime.result(task.taskId));
+        assert.equal(result.status,"completed");
+        assert.deepEqual(calls,[[baseUrl+"/chat/completions","Bearer TEST-ONLY-WORKER-KEY"]]);
+    }finally{f.dispose();}
+});
+
 test("Agent reconstructs a complete tool call from an SSE stream above the former maximum wire size",async()=>{
     const encoder=new TextEncoder();
     const frameCount=33000;
