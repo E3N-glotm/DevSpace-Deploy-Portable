@@ -94,7 +94,7 @@ test("Worker preserves the custom provider prefix saved by Electron",async()=>{
     const baseUrl="https://opencode.ai/inference/go/openai/v1";
     const calls=[];
     const f=prepare({fetchOverride:(url,opts)=>{
-        calls.push([url,opts.headers.Authorization]);
+        calls.push([url,opts.headers.Authorization,opts.headers["x-opencode-session"],opts.headers["User-Agent"]]);
         return response({choices:[{message:{role:"assistant",content:"OK"}}]});
     }});
     try{
@@ -106,7 +106,49 @@ test("Worker preserves the custom provider prefix saved by Electron",async()=>{
         const task=f.runtime.delegate({workspaceId:"ws_test",modelId:"qwen_worker",instruction:"Check the output"});
         const result=await eventually(()=>f.runtime.result(task.taskId));
         assert.equal(result.status,"completed");
-        assert.deepEqual(calls,[[baseUrl+"/chat/completions","Bearer TEST-ONLY-WORKER-KEY"]]);
+        assert.deepEqual(calls.map(call=>call.slice(0,2)),[[baseUrl+"/chat/completions","Bearer TEST-ONLY-WORKER-KEY"]]);
+        assert.match(calls[0][2],/^ses_[a-f0-9]{32}$/);
+        assert.equal(calls[0][3],"DevSpacePortable/1.2.4");
+    }finally{f.dispose();}
+});
+
+test('OpenCode Worker reuses its session across tool rounds and separates jobs',async()=>{
+    const baseUrl="https://opencode.ai/inference/go/openai/v1",sessions=[];
+    let count=0;
+    const f=prepare({protectedKey:true,fetchOverride:(_url,opts)=>{
+        sessions.push(opts.headers["x-opencode-session"]);
+        assert.equal(opts.headers["User-Agent"],"DevSpacePortable/1.2.4");
+        assert.equal(opts.headers.Authorization,"Bearer TEST-ONLY-WORKER-KEY");
+        assert.equal(_url,baseUrl+"/chat/completions");
+        if(++count%2===1)return response({choices:[{message:{role:"assistant",content:null,
+            tool_calls:[{id:"call-read",type:"function",function:{name:"read_file",
+                arguments:JSON.stringify({path:"example.txt"})}}]}}]});
+        return response({choices:[{message:{role:"assistant",content:"done"}}]});
+    }});
+    try{
+        const {createModelProviderService}=createRequire(import.meta.url)("../../../ui-next/electron/model-providers.cjs");
+        const service=createModelProviderService({root:f.root,
+            cryptoService:{isEncryptionAvailable:()=>true,encryptString:()=>Buffer.from("test"),decryptString:()=>"test"},
+            credentialVault:{encryptString:()=>"DPAPI_CIPHERTEXT"}});
+        service.save({...service.list()[0],type:"custom",baseUrl,apiKey:"fixture-only"});
+        for(let i=0;i<2;i++){
+            const task=f.runtime.delegate({workspaceId:"ws_test",modelId:"qwen_worker",instruction:"Read example"});
+            const result=await eventually(()=>f.runtime.result(task.taskId));
+            assert.equal(result.status,"completed",result.error);
+            assert.equal(result.answer,"done");
+        }
+        assert.equal(sessions.length,4);
+        assert.match(sessions[0],/^ses_[a-f0-9]{32}$/);
+        assert.equal(sessions[0],sessions[1]);
+        assert.equal(sessions[2],sessions[3]);
+        assert.notEqual(sessions[0],sessions[2]);
+        const model=f.runtime.agentProfiles()[0];
+        const agent={profileId:model.id,inputTokens:0,outputTokens:0,estimatedUSD:0};
+        const task={id:"atask-fixed",deadline:Date.now()+30000};
+        await f.runtime.agentRequest(task,agent,model,[{role:"user",content:"Answer"}],[]);
+        await f.runtime.agentRequest(task,agent,model,[{role:"user",content:"Continue"}],[]);
+        assert.equal(sessions[4],sessions[5]);
+        assert.notEqual(sessions[4],sessions[0]);
     }finally{f.dispose();}
 });
 

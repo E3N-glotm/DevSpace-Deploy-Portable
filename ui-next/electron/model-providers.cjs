@@ -10,6 +10,9 @@ const {createModelUsageStore,emptyStats} = require('../../setup/model-usage.cjs'
 const {createModelDpapiVault} = require('../../setup/model-dpapi-vault.cjs');
 const reasoningPath=path.resolve(__dirname,'../../vendor/waishnav-devspace/dist/reasoning-adapter.cjs');
 const {resolveReasoning,reasoningEvidence}=require(fs.existsSync(reasoningPath)?reasoningPath:'../../app/node_modules/@waishnav/devspace/dist/reasoning-adapter.cjs');
+const openCodePath=path.resolve(__dirname,'../../vendor/waishnav-devspace/dist/opencode-headers.cjs');
+const {newSession,openCodeHeaders}=require(fs.existsSync(openCodePath)?openCodePath:
+  '../../app/node_modules/@waishnav/devspace/dist/opencode-headers.cjs');
 
 const TYPES = new Set(['deepseek','custom','ollama','vllm']);
 const ROLES = new Set(['worker','reviewer','planner']);
@@ -246,12 +249,13 @@ function createModelProviderService({root,cryptoService,fetchImpl=globalThis.fet
     const token=cryptoService.decryptString(Buffer.from(model.encryptedKey,'base64'));
     return {Authorization:'Bearer '+token};
   }
-  async function request(model,endpoint,{method='GET',body,timeout=REQUEST_TIMEOUT}={}){
+  async function request(model,endpoint,{method='GET',body,timeout=REQUEST_TIMEOUT,sessionId}={}){
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),timeout);
     try{
       const response=await fetchImpl(apiPath(model.baseUrl,endpoint),{
         method,headers:{Accept:'application/json',...auth(model),
+          ...openCodeHeaders(model.baseUrl,sessionId||newSession()),
           ...(body?{'Content-Type':'application/json'}:{})},
         ...(body?{body:JSON.stringify(body)}:{}),
         redirect:'error',signal:controller.signal,
@@ -311,6 +315,7 @@ function createModelProviderService({root,cryptoService,fetchImpl=globalThis.fet
       description:'Test whether structured tool calls are supported; no side effects',
       parameters:{type:'object',properties:{ok:{type:'boolean'}},required:['ok']}}};
     const isResponses=model.api==='responses';
+    const sessionId=newSession(); // one isolated probe; no cross-conversation cache mixing
     const max=reasoning?Math.min(model.maxOutputTokens||4096,2048):80;
     const planned=reasoning?resolveReasoning(model):null;
     const applied=reasoning?resolveReasoning(model,max):null;
@@ -331,7 +336,7 @@ function createModelProviderService({root,cryptoService,fetchImpl=globalThis.fet
     };
     try{
       const result=await request(model,isResponses?'responses':'chat/completions',
-        {method:'POST',body,timeout:reasoning?90000:REQUEST_TIMEOUT});
+        {method:'POST',body,sessionId,timeout:reasoning?90000:REQUEST_TIMEOUT});
       if(!result.ok)return {connected:false,httpStatus:result.status,
         functionCalling:tools?'unsupported':'not-tested',...(reasoning?{reasoning:{planned,applied,accepted:false}}:{})};
       const output=result.data;

@@ -40,6 +40,13 @@ DevSpace 本地 MCP 默认监听 `127.0.0.1:7676`。公网接入使用已经配�
 Portable 集成代码采用 [MIT 许可证](LICENSE)。上游软件和运行时组件遵循各自许可证，详见 [第三方许可说明](THIRD-PARTY-NOTICES.md)。
 
 
+## 1.2.4 dev4 OpenCode Go 会话请求头修复
+
+连接测试与模型 Worker 都会在 OpenCode inference 请求中加入符合官方要求的
+`x-opencode-session` 和专属 `User-Agent`；同一 Worker 任务多轮使用稳定会话 ID，
+其他 OpenAI 兼容服务不受影响。开发版只在本地打包，GitHub Release 仅发布正式版。
+详见 [dev4 说明](docs/releases/DEV-1.2.4-dev4.md)。
+
 ## 1.2.4 dev3 自定义模型 API 地址修复
 
 自定义 OpenAI 兼容 API 支持多级 HTTPS 路径。详见 [dev3 说明](docs/releases/DEV-1.2.4-dev3.md)。

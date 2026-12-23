@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { fetch as httpFetch, getGlobalDispatcher } from "undici";
 import reasoningAdapter from "./reasoning-adapter.cjs";
 import { taskControlOwner, taskControlDecision } from "./agent-task-control.js";
+import opencodeSession from "./opencode-headers.cjs";
 import {
     readFileTool, grepFilesTool, listDirectoryTool, writeFileTool, editFileTool,
 } from "./pi-tools.js";
@@ -349,7 +350,7 @@ export function createModelWorkerRuntime({
             const thinking=agent?reasoning.parameters:model.type==="deepseek"?{thinking:{type:"disabled"}}:{temperature:0};
             const response=await fetchImpl(url,{
                 method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json",
-                    ...authorization},
+                    ...authorization,...opencodeSession.openCodeHeaders(model.baseUrl,job.sessionId)},
                 redirect:"error",signal:controller.signal,dispatcher:modelDispatcher,
                 body:JSON.stringify({model:model.model,messages,tools,tool_choice:"auto",stream:agent,
                     ...(agent?{stream_options:{include_usage:true}}:{}),
@@ -477,6 +478,7 @@ export function createModelWorkerRuntime({
             const priorUSD=(task.previousAgents??[]).filter(a=>a.profileId===agent.profileId)
                 .reduce((sum,a)=>sum+a.estimatedUSD,0);
             const job={modelId:agent.profileId,maxTaskUSD:model.maxTaskUSD||1,
+                sessionId:opencodeSession.sessionForTask(task?.id),
                 inputTokens:agent.inputTokens,outputTokens:agent.outputTokens,estimatedUSD:agent.estimatedUSD+priorUSD};
             try{
                 return await withBackend(model,signal,()=>infer(job,model,messages,tools,true,signal,onDelta),task.backendParallelism);
@@ -527,6 +529,7 @@ export function createModelWorkerRuntime({
             const model=getProfile(modelId);
             const taskId="mworker_"+randomUUID();
             const job={taskId,workspaceId,modelId,status:"queued",instruction,
+                sessionId:opencodeSession.sessionForTask(taskId),
                 allowWrites,steps:0,toolCalls:0,inputTokens:0,outputTokens:0,
                 estimatedUSD:0,maxTaskUSD:model.maxTaskUSD||1,evidence:[],answer:"",
                 error:null,controller:new AbortController(),cancelled:false,

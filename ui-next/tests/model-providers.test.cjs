@@ -4,6 +4,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const {createModelProviderService,normalizeUrl,makeBudget}=require('../electron/model-providers.cjs');
+const {openCodeHeaders,sessionForTask}=require('../../vendor/waishnav-devspace/dist/opencode-headers.cjs');
 const testRoot=path.resolve(__dirname,'../../reports');
 fs.mkdirSync(testRoot,{recursive:true});
 
@@ -37,7 +38,8 @@ test('custom HTTPS prefix survives save, reload, discovery and both probe protoc
   const base='https://opencode.ai/inference/go/openai/v1';
   const calls=[];
   const fetchImpl=async(url,opts)=>{
-    calls.push([opts.method,url,opts.headers.Authorization,opts.redirect]);
+    calls.push([opts.method,url,opts.headers.Authorization,opts.redirect,
+      opts.headers['x-opencode-session'],opts.headers['User-Agent']]);
     return json({data:[{id:'code-model'}],choices:[{message:{content:'OK'}}],output:[]});
   };
   const f=fixture(fetchImpl);
@@ -51,8 +53,43 @@ test('custom HTTPS prefix survives save, reload, discovery and both probe protoc
     assert.equal((await reloaded.probe(saved.id)).connected,true);
     reloaded.save({...saved,api:'responses'});
     assert.equal((await reloaded.probe(saved.id)).connected,true);
-    assert.deepEqual(calls,['models','chat/completions','responses'].map((suffix,i)=>
+    assert.deepEqual(calls.map(x=>x.slice(0,4)),['models','chat/completions','responses'].map((suffix,i)=>
       [i?'POST':'GET',base+'/'+suffix,'Bearer fixture-only','error']));
+    for(const call of calls){
+      assert.match(call[4],/^ses_[a-f0-9]{32}$/);
+      assert.equal(call[5],'DevSpacePortable/1.2.4');
+    }
+    assert.notEqual(calls[1][4],calls[2][4],'independent probes must not share a session');
+  }finally{f.cleanup();}
+});
+
+test('OpenCode session headers are scoped to the official inference host and base path',()=>{
+  const base='https://opencode.ai/inference/go/openai/v1';
+  const session=sessionForTask('task-abc');
+  assert.equal(session,sessionForTask('task-abc'));
+  assert.notEqual(session,sessionForTask('task-other'));
+  assert.deepEqual(openCodeHeaders(base,session),{
+    'x-opencode-session':session,'User-Agent':'DevSpacePortable/1.2.4'});
+  for(const address of [
+    'https://opencode.ai.evil.example/inference/go/openai/v1',
+    'http://opencode.ai/inference/go/openai/v1',
+    'https://opencode.ai/console/mcp',
+    'https://api.deepseek.com/v1','https://gateway.example/v1',
+  ]) assert.deepEqual(openCodeHeaders(address,session),{});
+  assert.throws(()=>openCodeHeaders(base,'bad\r\nx-injected: yes'),/OPENCODE_SESSION_ID_REQUIRED/);
+});
+
+test('OpenCode Go inference mocks reject missing sessions but accept a normal probe',async()=>{
+  const base='https://opencode.ai/inference/go/openai/v1';
+  const f=fixture(async(url,opts)=>{
+    assert.equal(url,base+'/chat/completions');
+    if(!opts.headers['x-opencode-session']) return json({error:{code:'missing_session_id'}},400);
+    assert.match(opts.headers['x-opencode-session'],/^ses_[a-f0-9]{32}$/);
+    return json({choices:[{message:{role:'assistant',content:'OK'}}]});
+  });
+  try{
+    const profile=f.service.save(input({type:'custom',baseUrl:base,apiKey:'fixture-only'}));
+    assert.equal((await f.service.probe(profile.id)).connected,true);
   }finally{f.cleanup();}
 });
 
