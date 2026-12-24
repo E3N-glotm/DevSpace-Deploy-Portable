@@ -105,6 +105,67 @@ test("delegated empty results and inference errors cannot be automatically accep
     }
     await f.runtime.close();f.sqlite.close();
 });
+test("OpenCode reasoning-only reply resumes with a visible answer, without replaying hidden reasoning",async()=>{
+    const upstream=[{content:"",reasoning_content:"private reasoning ".repeat(9000),finish_reason:"length"},{content:"Actual result with evidence",finish_reason:"stop"}];
+    const captured=[];
+    const profile={id:"p1",name:"OpenCode Go",role:"worker",api:"chat",
+        type:"custom",baseUrl:"https://opencode.ai/inference/go/openai/v1",
+        allowCalls:true,callPolicyRevision:"r1",contextLength:524288,maxOutputTokens:4096};
+    const f=fixture({profiles:()=>[profile],request:async(_task,_agent,_profile,messages)=>{
+        captured.push(messages.map(m=>({...m})));
+        return upstream.shift();
+    }});
+    try{
+        const task=f.runtime.start({workspaceId:"ws",instruction:"Complete the actual work",allowWrites:false},{delegated:true});
+        const done=await until(f.runtime,task.id,["completed","paused"]);
+        assert.equal(done.status,"completed",done.error);
+        assert.equal(done.result,"Actual result with evidence");
+        assert.equal(captured.length,2);
+        assert.equal(captured[1].at(-1).role,"user");
+        assert.match(captured[1].at(-1).content,/do not return only hidden reasoning/i);
+        assert.equal(captured[1].some(m=>JSON.stringify(m).includes("private reasoning")),false);
+        const events=f.runtime.events(task.id);
+        assert.equal(events.filter(e=>e.kind==="empty-visible-retry").length,1);
+        assert.equal(events.filter(e=>e.kind==="empty-visible-exhausted").length,0);
+        assert.equal(events.filter(e=>e.kind==="auto-accepted").length,1);
+        assert.equal(events.find(e=>e.kind==="empty-visible-retry").finishReason,"length");
+        assert.equal(events.find(e=>e.kind==="empty-visible-retry").reasoningChars,"private reasoning ".repeat(9000).length);
+    }finally{await f.runtime.close();f.sqlite.close();}
+});
+test("OpenCode repeated empty replies pause after two retries rather than infinite paid inference",async()=>{
+    let count=0;
+    const profile={id:"p1",name:"OpenCode Go",role:"worker",api:"chat",type:"custom",
+        baseUrl:"https://opencode.ai/inference/go/openai/v1",allowCalls:true,
+        callPolicyRevision:"r1",contextLength:524288,maxOutputTokens:4096};
+    const f=fixture({profiles:()=>[profile],request:async()=>{
+        count++;return {content:" ",reasoning_content:"thinking",finish_reason:"stop"};
+    }});
+    try{
+        const task=f.runtime.start({workspaceId:"ws",instruction:"Finish with evidence"},{delegated:true});
+        const done=await until(f.runtime,task.id,["completed","paused"]);
+        assert.equal(done.status,"paused");
+        assert.equal(done.error,"MODEL_EMPTY_VISIBLE_REPLY_AFTER_RETRY");
+        assert.equal(count,3);
+        assert.equal(f.runtime.events(task.id).filter(e=>e.kind==="empty-visible-retry").length,2);
+        assert.equal(f.runtime.events(task.id).filter(e=>e.kind==="empty-visible-exhausted").length,1);
+        assert.equal(f.runtime.events(task.id).some(e=>e.kind==="auto-accepted"),false);
+    }finally{await f.runtime.close();f.sqlite.close();}
+});
+test("OpenCode empty content with a valid agent_finish call is not an empty reply",async()=>{
+    const profile={id:"p1",name:"OpenCode Go",role:"worker",api:"chat",type:"custom",
+        baseUrl:"https://opencode.ai/inference/go/openai/v1",allowCalls:true,
+        callPolicyRevision:"r1",contextLength:524288,maxOutputTokens:4096};
+    const f=fixture({profiles:()=>[profile],request:async()=>({
+        content:null,reasoning_content:"thought",tool_calls:[call("agent_finish",{decision:"submit",summary:"Verified changes"})],
+    })});
+    try{
+        const task=f.runtime.start({workspaceId:"ws",instruction:"Verify"},{delegated:true});
+        const done=await until(f.runtime,task.id,["completed","paused"]);
+        assert.equal(done.status,"completed",done.error);
+        assert.equal(done.result,"Verified changes");
+        assert.equal(f.runtime.events(task.id).some(e=>e.kind==="empty-visible-retry"),false);
+    }finally{await f.runtime.close();f.sqlite.close();}
+});
 test("review threshold cannot complete a group before all configured members participate",async()=>{
     const profiles=[1,2,3].map(i=>({id:"p"+i,name:"Agent "+i,role:"worker",api:"chat",allowCalls:true,callPolicyRevision:"r"+i,contextLength:32000,maxOutputTokens:1024}));
     const f=fixture({profiles:()=>profiles,groups:()=>[{id:"g",members:profiles.map(p=>p.id),isDefault:true,requiredReviews:1}],request:async(_t,a)=>{

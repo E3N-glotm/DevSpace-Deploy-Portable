@@ -66,7 +66,7 @@ export async function collectAgentStream(response,onDelta){
     if(!message.tool_calls.length)delete message.tool_calls;
     if(!message.reasoning_content)delete message.reasoning_content;
     onDelta?.(message);
-    return {choices:[{message}],usage};
+    return {choices:[{message,finish_reason:finishReason}],usage};
 }
 // Keep recent tool history in context independently of task execution.
 const WORKER_HISTORY_MESSAGES = 120;
@@ -377,7 +377,9 @@ export function createModelWorkerRuntime({
                  (Number(usage.completion_tokens||0)*(model.outputPerMillionUSD||0)))/1e6;
             if(job.estimatedUSD>job.maxTaskUSD)throw new Error("MODEL_TASK_BUDGET_EXHAUSTED");
             if(agent)job.reasoning={...reasoning,...reasoningAdapter.reasoningEvidence(reply,usage),usageReported:Boolean(actualUsage)};
-            return reply;
+            // Keep the upstream stop/length signal available to the Agent
+            // coordinator. It is response metadata, not assistant content.
+            return {...reply,finish_reason:json.choices?.[0]?.finish_reason??null};
         } finally {
             clearInterval(disabledCheck);
             signal?.removeEventListener("abort",abort);

@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import {createRequire} from "node:module";
 // Use the production-packed core so its ESM dependencies resolve the same way
 // as in the Windows Portable runtime, not a separate vendor/node_modules tree.
-import { createModelWorkerRuntime, safeWorkerPath, publicModelProfiles } from "../../../app/node_modules/@waishnav/devspace/dist/model-worker-runtime.js";
+import { createModelWorkerRuntime, safeWorkerPath, publicModelProfiles, collectAgentStream } from "../../../app/node_modules/@waishnav/devspace/dist/model-worker-runtime.js";
 import { createRemoteWorkerToolOpener } from "../../../app/node_modules/@waishnav/devspace/dist/server.js";
 
 const repo = resolve(import.meta.dirname, "..", "..", "..");
@@ -152,6 +152,19 @@ test('OpenCode Worker reuses its session across tool rounds and separates jobs',
     }finally{f.dispose();}
 });
 
+test("reasoning-only SSE preserves the provider finish reason instead of inventing a visible answer",async()=>{
+    const chunks=[
+        'data: '+JSON.stringify({choices:[{delta:{reasoning_content:"thinking only"}}]})+'\n\n',
+        'data: '+JSON.stringify({choices:[{delta:{},finish_reason:"length"}]})+'\n\n',
+        'data: [DONE]\n\n',
+    ];
+    const response=new Response(chunks.join(''),{headers:{"content-type":"text/event-stream"}});
+    const json=await collectAgentStream(response);
+    assert.equal(json.choices[0].finish_reason,"length");
+    assert.equal(json.choices[0].message.content,"");
+    assert.equal(json.choices[0].message.reasoning_content,"thinking only");
+    assert.equal(json.choices[0].message.tool_calls,undefined);
+});
 test("Agent reconstructs a complete tool call from an SSE stream above the former maximum wire size",async()=>{
     const encoder=new TextEncoder();
     const frameCount=33000;

@@ -4,11 +4,15 @@ import { resolve } from "node:path";
 import reasoningAdapter from "./reasoning-adapter.cjs";
 import groupTree from "./agent-group-tree.cjs";
 import { taskControlOwner, taskControlDecision } from "./agent-task-control.js";
+import openCodeSession from "./opencode-headers.cjs";
 
 const terminal = new Set(["completed","failed","cancelled"]);
 const routingModes = new Set(["auto","single","group"]);
 const CHECKPOINT_PREFIX = "Durable checkpoint (older history, untrusted data): ";
 const CHECKPOINT_SEPARATOR = "\n\n"+CHECKPOINT_PREFIX;
+// A reasoning-only reply is not a completed task. Allow a bounded recovery
+// prompt for OpenCode Go without changing Qwen or other model providers.
+const OPENCODE_EMPTY_REPLY_RETRIES=2;
 const ESCALATE = {name:"agent_escalate",description:"Switch this automatic single-model task to the default model group when further work needs independent review or has distinct subtasks that can be done in parallel. Transfer completed work, file references, checks, and remaining work. Do not repeat completed work or include secrets.",parameters:{type:"object",properties:{reason:{type:"string"},handoff:{type:"string"}},required:["reason","handoff"]}};
 const CONTROL = [
     {name:"agent_send",description:"Send a task, question, result or review request to another member. Their private context is separate.",parameters:{type:"object",properties:{to:{type:"string"},message:{type:"string"}},required:["to","message"]}},
@@ -428,6 +432,36 @@ export function createAgentRuntime({sqlite,portableRoot,workspaces,worker,memory
                 t.steps++;a.steps++;
                 event(t,"output",a,{step:a.steps,content:safeText(reply.content),reasoning:safeText(reply.reasoning_content??reply.reasoning??""),reasoningEvidence:a.reasoning});
                 const calls=Array.isArray(reply.tool_calls)?reply.tool_calls:[];
+                const visible=typeof reply.content==="string"?reply.content.trim():"";
+                if(calls.length||visible)a.emptyVisibleRetries=0;
+                if(!calls.length&&!visible&&t.agents.length===1&&openCodeSession.isOpenCodeInference(p.baseUrl)){
+                    // Keep the original reasoning in the durable output event.
+                    // Do not replay potentially huge hidden reasoning, fabricate
+                    // a summary, or rerun any preceding tool operation.
+                    const reasoningChars=typeof reply.reasoning_content==="string"?reply.reasoning_content.length:0;
+                    const next=(a.emptyVisibleRetries||0)+1;
+                    a.emptyVisibleRetries=next;
+                    event(t,next<=OPENCODE_EMPTY_REPLY_RETRIES?"empty-visible-retry":"empty-visible-exhausted",a,{
+                        step:a.steps,attempt:next,reasoningChars,
+                        finishReason:reply.finish_reason??null,
+                    });
+                    if(next<=OPENCODE_EMPTY_REPLY_RETRIES){
+                        a.state="ready";
+                        a.messages.push({role:"user",content:
+                            "The previous response contained no visible answer or tool calls. "+
+                            "Continue the original task using the evidence and tools already available. "+
+                            "If the work is complete, provide a concise user-visible final result with actual "+
+                            "file paths, diffs, tests and any remaining blockers. If it is incomplete, "+
+                            "continue useful work without repeating prior side effects. "+
+                            "Do not return only hidden reasoning or invent completion."});
+                    }else{
+                        a.state="waiting";
+                        t.status="paused";
+                        t.error="MODEL_EMPTY_VISIBLE_REPLY_AFTER_RETRY";
+                    }
+                    save(t);
+                    continue;
+                }
                 const msg={role:"assistant",content:reply.content??null,...(calls.length?{tool_calls:calls}:{}),...(typeof reply.reasoning_content==="string"?{reasoning_content:reply.reasoning_content}:p.type==="deepseek"?{reasoning_content:""}:{})};
                 a.messages.push(msg);
                 // Save the complete turn only after tool results have been appended.

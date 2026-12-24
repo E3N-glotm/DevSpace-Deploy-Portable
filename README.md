@@ -40,6 +40,13 @@ DevSpace 本地 MCP 默认监听 `127.0.0.1:7676`。公网接入使用已经配�
 Portable 集成代码采用 [MIT 许可证](LICENSE)。上游软件和运行时组件遵循各自许可证，详见 [第三方许可说明](THIRD-PARTY-NOTICES.md)。
 
 
+## 1.2.4 dev5 OpenCode Go 推理空答复恢复
+
+针对 EMPTY_AGENT_RESULT，仅对 OpenCode Go 的单 Agent 任务实施最多两次明确要求可见答复的恢复尝试，
+保留已有工具执行证据、不重放工具调用、不把模型内部推理充当最终结果。持续只有推理而没有公开答复时，
+以 MODEL_EMPTY_VISIBLE_REPLY_AFTER_RETRY 暂停并保留上下文；Qwen 路径不改动。
+详见 [dev5 说明](docs/releases/DEV-1.2.4-dev5.md)。
+
 ## 1.2.4 dev4 OpenCode Go 会话请求头修复
 
 连接测试与模型 Worker 都会在 OpenCode inference 请求中加入符合官方要求的
